@@ -27,7 +27,7 @@ try {
   const click = name => page.getByRole('button', { name, exact: true }).click()
   await click('登录')
   await page.locator('.hero').waitFor()
-  await page.locator('.line', { hasText: '面板版本' }).getByText('1.3.1').waitFor()
+  await page.locator('.line', { hasText: '面板版本' }).getByText('1.3.2').waitFor()
   await page.locator('.line', { hasText: 'UDP 端口 (QUIC)' }).waitFor()
   // Verify the arrow icon inside the hero button is sized like an icon and does not overlap text.
   const heroBtn = page.locator('.hero button')

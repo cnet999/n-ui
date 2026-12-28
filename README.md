@@ -1,4 +1,4 @@
-# n-ui (navie) 1.3.1
+# n-ui (navie) 1.3.2
 
 适用于启用 `systemd` 的 **Debian / Ubuntu** 服务器，支持 **AMD64** 与 **ARM64**。
 
@@ -21,7 +21,7 @@ apt-get update && apt-get install -y ca-certificates curl
 ### 2. 一键安装 / 升级
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/cnet999/n-ui/v1.3.1/deploy.sh | bash
+curl -fsSL https://raw.githubusercontent.com/cnet999/n-ui/v1.3.2/deploy.sh | bash
 ```
 
 安装脚本会自动识别架构、校验发布包 SHA-256、创建独立隔离账号（`navie` 与 `navie-core`）、安装 `n-ui` 快捷管理菜单并注册 systemd 服务。
@@ -31,10 +31,10 @@ curl -fsSL https://raw.githubusercontent.com/cnet999/n-ui/v1.3.1/deploy.sh | bas
 1. **保存初始管理员口令**：首次安装时终端会打印随机生成的管理员口令，请立即保存（登录后可在「面板设置」修改）。
 2. **选择面板管理入口**（仅控制管理面板访问方式，不修改代理服务端口）：
    * **`0` 保留当前配置**：从旧版本升级时推荐选择，完整保留原有入口与数据库配置。
-   * **`1` 本机监听 `127.0.0.1`（推荐）**：适合 SSH 隧道或同机反向代理（如 Lucky / Nginx）。
-     * 使用 SSH 隧道，或同机 Lucky 已开启「使用目标地址 Host 请求头」时，反代域名直接留空回车，Lucky 后端填 `http://127.0.0.1:7891`。
-     * 如果反代保留原始 `Host` 请求头，请按提示填写外部访问域名（或 `域名:端口`）。
-     * 如需在同机反代后按真实客户端 IP 区分登录审计与限流，请先确保反代会覆盖转发头，再运行 `sudo navie local 7891 trust`（或 `sudo navie proxy 域名[:端口] 7891 trust`）。
+   * **`1` 本机监听 `127.0.0.1`（推荐）**：开箱即用支持 **SSH 隧道**、**同机 Lucky 反向代理**（无论是否开启「使用目标地址 Host 请求头」）、**Cloudflare Tunnel (`cloudflared`)** 及其他同机反代：
+     * Lucky 反代或 Cloudflare Tunnel 后端直接填写 `http://127.0.0.1:7891` 即可，无需额外配置 Host 请求头或域名白名单。
+     * 如需严格限制仅允许某个特定外部域名访问，可在安装向导填写反代域名或执行 `sudo navie proxy 域名[:端口] 7891`。
+     * 如需在同机 Lucky 反代或 Cloudflare Tunnel 后按真实客户端 IP（`CF-Connecting-IP` / `X-Forwarded-For`）区分登录审计与限流，请先确保反代会覆盖转发头，再运行 `sudo navie local 7891 trust`。
    * **`2` IP 直连（HTTP 明文）**：仅适合受信任的内网或隔离网络，公网请勿使用。
    * **`3` HTTPS 直连**：需提前准备与管理域名或 IP 匹配、且 `navie` 用户组可读的 PEM 证书链与私钥；证书文件更新后会自动热重载，无需重启面板。
 

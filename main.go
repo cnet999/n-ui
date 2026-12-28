@@ -240,6 +240,11 @@ func clientKey(r *http.Request) string {
 	// the peer socket is loopback, and NAVIE_TRUST_PROXY=1 is explicitly enabled.
 	if local && os.Getenv("NAVIE_TRUST_PROXY") == "1" {
 		if ip := net.ParseIP(peer); ip != nil && ip.IsLoopback() {
+			if cfIP := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cfIP != "" {
+				if addr, err := netip.ParseAddr(cfIP); err == nil && !addr.IsLoopback() {
+					return addr.String()
+				}
+			}
 			if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 				parts := strings.Split(xff, ",")
 				for i := len(parts) - 1; i >= 0; i-- {
@@ -259,14 +264,32 @@ func clientKey(r *http.Request) string {
 	return peer
 }
 
+func requestIsHTTPS(r *http.Request) bool {
+	if r.TLS != nil || proxyHost(r.Host) {
+		return true
+	}
+	if strings.HasPrefix(strings.ToLower(r.Header.Get("Origin")), "https://") {
+		return true
+	}
+	if local {
+		if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+			return true
+		}
+		if strings.Contains(strings.ToLower(r.Header.Get("CF-Visitor")), `"scheme":"https"`) {
+			return true
+		}
+	}
+	return false
+}
+
 func setSessionCookie(w http.ResponseWriter, r *http.Request, id string) {
 	cookiePath := getPanelPath()
 	if cookiePath == "" {
 		cookiePath = "/"
 	}
-	// TLS may terminate at a same-host reverse proxy. Origin can only
-	// strengthen the cookie flag, never authorize a request.
-	secure := r.TLS != nil || proxyHost(r.Host) || strings.HasPrefix(r.Header.Get("Origin"), "https://")
+	// TLS may terminate at a same-host reverse proxy or Cloudflare Tunnel.
+	// Proxy scheme headers can only strengthen the cookie Secure flag.
+	secure := requestIsHTTPS(r)
 	http.SetCookie(w, &http.Cookie{Name: "navie", Value: id, Path: cookiePath, Secure: secure, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 }
 
@@ -428,19 +451,65 @@ func proxyHost(authority string) bool {
 	return local && want != "" && normalizeAuthority(authority) == normalizeAuthority(want)
 }
 
+func parseValidHost(authority string) (string, bool) {
+	if authority == "" || strings.ContainsAny(authority, " \t\r\n\x00/\\@?#\"'") {
+		return "", false
+	}
+	var host, port string
+	if strings.HasPrefix(authority, "[") {
+		if strings.HasSuffix(authority, "]") {
+			host = authority[1 : len(authority)-1]
+		} else {
+			var err error
+			host, port, err = net.SplitHostPort(authority)
+			if err != nil || !validPort(port, 1) {
+				return "", false
+			}
+		}
+		if _, err := netip.ParseAddr(host); err != nil {
+			return "", false
+		}
+		return host, true
+	}
+	if strings.Contains(authority, ":") {
+		var err error
+		host, port, err = net.SplitHostPort(authority)
+		if err != nil || !validPort(port, 1) {
+			return "", false
+		}
+	} else {
+		host = authority
+	}
+	if host == "" {
+		return "", false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return host, true
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return host, true
+	}
+	if len(host) <= 253 && match("[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?([.][a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*", host) {
+		return host, true
+	}
+	return "", false
+}
+
 func allowedHost(authority string) bool {
+	host, ok := parseValidHost(authority)
+	if !ok {
+		return false
+	}
 	if proxyHost(authority) {
 		return true
 	}
-	host, _, err := net.SplitHostPort(authority)
-	if err != nil {
-		// Host can omit the default port.
-		host = authority
-		if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
-			host = host[1 : len(host)-1]
-		}
-	}
 	if local {
+		// In default 127.0.0.1 mode (no explicit NAVIE_PROXY_HOST restriction), allow any
+		// well-formed Host so SSH tunnels, Lucky (with or without target Host rewrite),
+		// and Cloudflare Tunnel work out of the box.
+		if os.Getenv("NAVIE_PROXY_HOST") == "" {
+			return true
+		}
 		return strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback()
 	}
 	want := os.Getenv("NAVIE_HOST")

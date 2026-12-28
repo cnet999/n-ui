@@ -250,7 +250,7 @@ func accessCommand(args []string, in io.Reader, out io.Writer) (panelAccess, err
 				fmt.Fprintln(out, "  0  保留当前配置")
 				def = "0"
 			}
-			fmt.Fprintln(out, "  1  127.0.0.1  本机、SSH 隧道或同机 Lucky 反代")
+			fmt.Fprintln(out, "  1  127.0.0.1  本机、SSH 隧道、同机 Lucky 反代或 Cloudflare Tunnel（推荐）")
 			fmt.Fprintln(out, "  2  IP 直连    HTTP 明文，仅适合受信任的隔离网络")
 			fmt.Fprintln(out, "  3  HTTPS      使用已有证书，通过域名或 IP 访问")
 			switch ask("选择", def) {
@@ -261,7 +261,7 @@ func accessCommand(args []string, in io.Reader, out io.Writer) (panelAccess, err
 				continue
 			case "1":
 				port := ask("本机端口", "7891")
-				host := ask("Lucky 保留原始 Host 时填写外部域名[:端口]；SSH 或已开启「使用目标地址 Host 请求头」直接回车", "")
+				host := ask("可选：仅限制特定外部域名[:端口]访问时填写；SSH / Lucky / Cloudflare Tunnel 直接回车即可", "")
 				choice = []string{"local", port}
 				if host != "" {
 					choice = []string{"proxy", host, port}

@@ -32,9 +32,9 @@ show_access() {
   if [[ $bind == 127.0.0.1 ]]; then
     echo "SSH 隧道：ssh -N -L $port:127.0.0.1:$port USER@SERVER"
     if [[ -n $proxy ]]; then
-      echo "HTTPS 反代入口 https://$proxy$panel_path，保留原始 Host"
+      echo "HTTPS 反代入口 https://$proxy$panel_path（已开启白名单限制）"
     else
-      echo "同机 Lucky 请开启「使用目标地址 Host 请求头」，后端使用 http://127.0.0.1:$port"
+      echo "同机 Lucky 反代 / Cloudflare Tunnel：后端直接填 http://127.0.0.1:$port（无需额外修改 Host 头设置）"
     fi
   elif [[ $scheme == http ]]; then
     echo '注意：IP 直连采用明文 HTTP，仅适合受信任的隔离网络。'
