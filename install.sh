@@ -13,8 +13,38 @@ cd "$(dirname "$0")"
 arch=$(dpkg --print-architecture)
 [[ $arch == amd64 || $arch == arm64 ]] || exit 1
 sha256sum -c SHA256SUMS
-apt-get update
-apt-get install -y ca-certificates curl openssl sudo xz-utils iproute2 socat
+has_dep() {
+  local pkg=$1 check=$2 status
+  status=$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null || true)
+  if [[ $status == 'install ok installed' ]]; then
+    return 0
+  fi
+  if [[ $check == /* ]]; then
+    [[ -s $check ]]
+  else
+    command -v "$check" >/dev/null 2>&1
+  fi
+}
+missing_pkgs=()
+for pair in \
+  'ca-certificates:/etc/ssl/certs/ca-certificates.crt' \
+  'curl:curl' \
+  'openssl:openssl' \
+  'sudo:sudo' \
+  'xz-utils:xz' \
+  'iproute2:ss' \
+  'socat:socat'; do
+  pkg=${pair%%:*}
+  check=${pair#*:}
+  if ! has_dep "$pkg" "$check"; then
+    missing_pkgs+=("$pkg")
+  fi
+done
+if (( ${#missing_pkgs[@]} > 0 )); then
+  echo "正在安装缺失依赖：${missing_pkgs[*]}"
+  apt-get update || echo '提示：部分 apt 软件源更新失败，尝试继续安装所需依赖…' >&2
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing_pkgs[@]}"
+fi
 for u in navie navie-core; do
   if ! id "$u" > /dev/null 2>&1; then
     useradd -r -U -d "/var/lib/$u" -s /usr/sbin/nologin "$u"

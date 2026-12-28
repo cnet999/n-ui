@@ -23,12 +23,25 @@ try {
   page.setDefaultTimeout(5000)
 
   await page.goto('http://127.0.0.1:17891/')
+  // Verify login background gradient switcher and dark/light mode toggle before login.
+  await page.getByRole('button', { name: '换个背景' }).click()
+  assert.equal(await page.locator('.entry').getAttribute('data-gradient'), '1')
+  await page.getByRole('button', { name: '深色模式', exact: true }).click()
+  assert.equal(await page.evaluate(() => document.documentElement.getAttribute('data-darkmode')), 'true')
+  await page.getByRole('button', { name: '浅色模式', exact: true }).click()
+  assert.equal(await page.evaluate(() => document.documentElement.getAttribute('data-darkmode')), 'false')
+
   await page.locator('input').fill(pwd)
   const click = name => page.getByRole('button', { name, exact: true }).click()
   await click('登录')
   await page.locator('.hero').waitFor()
-  await page.locator('.line', { hasText: '面板版本' }).getByText('1.3.2').waitFor()
+  await page.locator('.line', { hasText: '面板版本' }).getByText('1.3.3').waitFor()
   await page.locator('.line', { hasText: 'UDP 端口 (QUIC)' }).waitFor()
+  // Verify desktop sidebar collapse & expand toggle.
+  await page.getByRole('button', { name: '折叠侧边栏', exact: true }).click()
+  assert.equal(await page.evaluate(() => document.documentElement.getAttribute('data-sidebar')), 'collapsed')
+  await page.getByRole('button', { name: '展开侧边栏', exact: true }).click()
+  assert.equal(await page.evaluate(() => document.documentElement.getAttribute('data-sidebar')), null)
   // Verify the arrow icon inside the hero button is sized like an icon and does not overlap text.
   const heroBtn = page.locator('.hero button')
   const heroSvg = page.locator('.hero button svg')

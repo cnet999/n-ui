@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# n-ui 1.3.2 — download the matching native release, then run its installer.
+# n-ui 1.3.3 — download the matching native release, then run its installer.
 set -euo pipefail
 
 deploy() (
-  local version=1.3.2 arch expected file dir
+  local version=1.3.3 arch expected file dir
   local -a elevate=()
   if [[ ! -r /etc/os-release || ! -d /run/systemd/system ]]; then
     echo '请使用已启动 systemd 的 Debian 或 Ubuntu 服务器。' >&2
@@ -16,13 +16,25 @@ deploy() (
   esac
   arch=$(dpkg --print-architecture)
   case "$arch" in
-    amd64) expected=4ddc81fe0e34aca088caeb155e1f785c15ba75b117d765bac0a550ce14af85cd ;;
-    arm64) expected=5e51b0cd4c233246ff6b5f8b76ec993def32440775c947270f4ac7fbb5d4d3e9 ;;
+    amd64) expected=a20fc177adeddc13c59aff9264b7291be69cfffea944ee6057de4053a8bb8c07 ;;
+    arm64) expected=89fbfcc35aef1e63c9d08ba8c993042fae7e1e37a56d25d63a22b9e410ef0eae ;;
     *) echo "暂不支持 $arch" >&2; exit 1 ;;
   esac
   if (( EUID != 0 )); then
     command -v sudo >/dev/null || { echo '请使用 root 或安装 sudo。' >&2; exit 1; }
-    elevate=(sudo)
+    local -a proxy_vars=()
+    local var joined
+    for var in http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY; do
+      if [[ -n ${!var:-} ]]; then
+        proxy_vars+=("$var")
+      fi
+    done
+    if (( ${#proxy_vars[@]} > 0 )); then
+      joined=$(IFS=,; printf '%s' "${proxy_vars[*]}")
+      elevate=(sudo "--preserve-env=$joined")
+    else
+      elevate=(sudo)
+    fi
   fi
   file="navie-linux-$arch.tar.gz"
   dir=$(mktemp -d)

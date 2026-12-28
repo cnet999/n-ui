@@ -130,8 +130,17 @@ case "${1:-help}" in
     switch_access "$@"
     ;;
   tools)
-    apt-get update
-    apt-get install -y golang-go git build-essential
+    missing=()
+    for pkg in golang-go git build-essential; do
+      if [[ $(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null || true) != 'install ok installed' ]]; then
+        missing+=("$pkg")
+      fi
+    done
+    if (( ${#missing[@]} > 0 )); then
+      echo "正在安装缺失工具：${missing[*]}"
+      apt-get update || echo '提示：部分 apt 软件源更新失败，尝试继续安装编译工具…' >&2
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}"
+    fi
     if [[ ! -x $home/.acme.sh/acme.sh ]]; then
       as_panel bash -ec 'umask 077; tmp=$(mktemp -d); trap '\''rm -rf -- "$tmp"'\'' EXIT; cd "$tmp"; curl -fsSL https://github.com/acmesh-official/acme.sh/archive/refs/tags/3.1.8.tar.gz -o acme.tar.gz; tar -xzf acme.tar.gz; cd acme.sh-3.1.8; ./acme.sh --install --nocron --no-profile --home "$HOME/.acme.sh"'
     fi
