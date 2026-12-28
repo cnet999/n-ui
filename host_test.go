@@ -26,6 +26,7 @@ func TestProxyHost(t *testing.T) {
 		{"different port", "web.example.org:8888", "web.example.org:9999", 403},
 		{"other domain", "web.example.org:8888", "bad.example.org:8888", 403},
 		{"default HTTPS", "web.example.org", "WEB.example.org", 200},
+		{"default HTTPS with explicit 443", "web.example.org", "web.example.org:443", 200},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("NAVIE_PROXY_HOST", tc.allowed)
@@ -78,5 +79,15 @@ func TestProxyLogin(t *testing.T) {
 		if w.Code != 200 {
 			t.Fatal("state failed", host, w.Code)
 		}
+	}
+}
+
+func TestAllowedHostIPv6Normalization(t *testing.T) {
+	prev := local
+	local = false
+	t.Cleanup(func() { local = prev })
+	t.Setenv("NAVIE_HOST", "2001:db8::1")
+	if !allowedHost("[2001:0db8::1]:9443") || allowedHost("[2001:db8::2]:9443") {
+		t.Fatal("IPv6 canonical matching failed")
 	}
 }

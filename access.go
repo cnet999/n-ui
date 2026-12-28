@@ -13,12 +13,77 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 type panelAccess struct {
 	addr, host, proxy, cert, key string
 	httpIP                       bool
+}
+
+type certReloader struct {
+	certPath, keyPath string
+	mu                sync.RWMutex
+	pair              *tls.Certificate
+	certMod, keyMod   time.Time
+	lastCheck         time.Time
+	checkInterval     time.Duration
+}
+
+func newCertReloader(certPath, keyPath string) (*certReloader, error) {
+	r := &certReloader{certPath: certPath, keyPath: keyPath, checkInterval: 5 * time.Second}
+	if err := r.reload(); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+func (r *certReloader) reload() error {
+	cs, err := os.Stat(r.certPath)
+	if err != nil {
+		return err
+	}
+	ks, err := os.Stat(r.keyPath)
+	if err != nil {
+		return err
+	}
+	pair, err := tls.LoadX509KeyPair(r.certPath, r.keyPath)
+	if err != nil {
+		return err
+	}
+	r.pair = &pair
+	r.certMod = cs.ModTime()
+	r.keyMod = ks.ModTime()
+	r.lastCheck = time.Now()
+	return nil
+}
+
+func (r *certReloader) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	r.mu.RLock()
+	if time.Since(r.lastCheck) < r.checkInterval && r.pair != nil {
+		p := r.pair
+		r.mu.RUnlock()
+		return p, nil
+	}
+	r.mu.RUnlock()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if time.Since(r.lastCheck) < r.checkInterval && r.pair != nil {
+		return r.pair, nil
+	}
+	r.lastCheck = time.Now()
+	cs, e1 := os.Stat(r.certPath)
+	ks, e2 := os.Stat(r.keyPath)
+	if e1 == nil && e2 == nil && (!cs.ModTime().Equal(r.certMod) || !ks.ModTime().Equal(r.keyMod)) {
+		if pair, err := tls.LoadX509KeyPair(r.certPath, r.keyPath); err == nil {
+			r.pair = &pair
+			r.certMod = cs.ModTime()
+			r.keyMod = ks.ModTime()
+		}
+	}
+	return r.pair, nil
 }
 
 func accessFromEnv() panelAccess {
@@ -98,12 +163,12 @@ func (a panelAccess) transport(preflight bool) (*tls.Config, error) {
 	if a.cert == "" || a.key == "" {
 		return nil, errors.New("HTTPS 需要证书链和私钥")
 	}
-	pair, e := tls.LoadX509KeyPair(a.cert, a.key)
+	reloader, e := newCertReloader(a.cert, a.key)
 	if e != nil {
 		return nil, fmt.Errorf("加载证书失败，请检查文件、配对和 navie 读取权限：%w", e)
 	}
 	if preflight {
-		leaf, e := x509.ParseCertificate(pair.Certificate[0])
+		leaf, e := x509.ParseCertificate(reloader.pair.Certificate[0])
 		if e != nil {
 			return nil, e
 		}
@@ -115,7 +180,7 @@ func (a panelAccess) transport(preflight bool) (*tls.Config, error) {
 			return nil, fmt.Errorf("证书与访问地址不匹配：%w", e)
 		}
 	}
-	return &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{pair}}, nil
+	return &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: reloader.get}, nil
 }
 
 func proxyAuthority(s string) (string, error) {

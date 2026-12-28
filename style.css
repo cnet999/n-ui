@@ -231,6 +231,16 @@ section,
 .note.bad {
   background: #ffedea;
 }
+.note.pending {
+  background: #e7f1fb;
+  color: #164873;
+}
+code {
+  background: #eff4f3;
+  padding: 2px 6px;
+  border-radius: 5px;
+  font-size: 13px;
+}
 .hero {
   background: linear-gradient(110deg, #144944, #17665b);
   color: white;

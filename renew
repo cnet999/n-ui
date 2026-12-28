@@ -3,8 +3,16 @@ set -eu
 if [ "${1:-}" = cron ]; then
   cd /var/lib/navie
   status=0
-  .acme.sh/acme.sh --cron --home /var/lib/navie/.acme.sh || status=$?
-  echo "$(date -Is) DNS 续期检查退出码 $status" >> renewal.log
+  out=$(.acme.sh/acme.sh --cron --home /var/lib/navie/.acme.sh 2>&1) || status=$?
+  {
+    echo "$(date -Is) DNS 续期检查退出码 $status"
+    if [ -n "$out" ]; then
+      printf '%s\n' "$out" | tail -n 10
+    fi
+  } >> renewal.log
+  if [ -f renewal.log ]; then
+    tail -n 200 renewal.log > renewal.log.tmp && mv renewal.log.tmp renewal.log
+  fi
   exit "$status"
 fi
 if systemctl is-active --quiet navie-core.service; then

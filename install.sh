@@ -52,8 +52,9 @@ if [[ ! -s /var/lib/navie/panel.db ]]; then
   echo "初始管理员口令（请立即保存） $pw"
 fi
 chmod 0600 /var/lib/navie/panel.db
+chmod 0600 /var/lib/navie/panel.db-wal /var/lib/navie/panel.db-shm 2>/dev/null || true
 ss -ltn '( sport = :80 or sport = :443 or sport = :7891 )'
 systemctl enable navie-core.service navie.service navie-renew.timer
 systemctl restart navie-renew.timer
 /usr/local/sbin/navie install-access "$access_state"
-echo '安装完成。运行 sudo navie access 更改面板入口，sudo navie status 查看当前地址。'
+echo '安装完成。运行 sudo navie access 更改面板入口，sudo navie status 查看当前地址，如需 DNS 自动签发或源码编译核心请运行 sudo navie tools。'

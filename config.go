@@ -1,28 +1,29 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
-	"encoding/base64"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
-
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
 
 func digest(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
+
 func active(a Account) bool {
 	if !a.Enabled {
 		return false
@@ -33,11 +34,83 @@ func active(a Account) bool {
 	t, e := time.Parse(time.RFC3339, a.Expires)
 	return e == nil && t.After(time.Now())
 }
+
 func match(p, s string) bool { return regexp.MustCompile("^(" + p + ")$").MatchString(s) }
+
 func domain(d string) bool {
-	return len(d) <= 253 && match("([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?[.])+[a-z]{2,63}", d)
+	return len(d) <= 253 && match("([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?[.])+([a-z]{2,63}|xn--[a-z0-9-]{2,59})", d)
 }
+
+func isLocalHost(host, proxyDomain string) bool {
+	h := strings.ToLower(strings.Trim(host, "[]"))
+	if h == "" {
+		return true
+	}
+	if h == "localhost" || (proxyDomain != "" && strings.EqualFold(h, proxyDomain)) {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		if ip.IsLoopback() || ip.IsUnspecified() {
+			return true
+		}
+		for _, localIP := range menuIPs() {
+			if lip := net.ParseIP(localIP); lip != nil && lip.Equal(ip) {
+				return true
+			}
+		}
+	}
+	cfg := accessFromEnv()
+	if bindHost, _, err := net.SplitHostPort(cfg.addr); err == nil && bindHost != "" && strings.EqualFold(bindHost, h) {
+		return true
+	}
+	if cfg.host != "" && strings.EqualFold(cfg.host, h) {
+		return true
+	}
+	return false
+}
+
+func validateUpstream(raw, proxyDomain string, proxyPort int) error {
+	if raw == "" || strings.ContainsAny(raw, " \t\r\n\x00{}#") {
+		return errors.New("请输入有效的后端地址，例如 http://127.0.0.1:8080 或 https://example.org")
+	}
+	u, e := url.Parse(raw)
+	if e != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("请输入有效的后端地址，例如 http://127.0.0.1:8080 或 https://example.org（不含路径）")
+	}
+	host := u.Hostname()
+	if host == "" {
+		return errors.New("后端主机名无效")
+	}
+	if !strings.EqualFold(host, "localhost") && net.ParseIP(host) == nil && !domain(strings.ToLower(host)) {
+		return errors.New("后端主机名或 IP 无效")
+	}
+	port := u.Port()
+	if port == "" {
+		if u.Scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	} else if !validPort(port, 1) {
+		return errors.New("后端端口无效")
+	}
+	if isLocalHost(host, proxyDomain) {
+		if port == strconv.Itoa(proxyPort) {
+			return errors.New("后端地址不能回环到代理端口")
+		}
+		panelPort := "7891"
+		if _, pp, err := net.SplitHostPort(accessFromEnv().addr); err == nil && pp != "" {
+			panelPort = pp
+		}
+		if port == panelPort || port == "7891" {
+			return errors.New("不能转发至管理面板端口")
+		}
+	}
+	return nil
+}
+
 func validate(c Config) error {
+	c.Domain = strings.ToLower(strings.TrimSpace(c.Domain))
 	if !domain(c.Domain) || c.Port < 1 || c.Port > 65535 || c.Port == 80 {
 		return errors.New("请填写有效域名和 HTTPS 端口")
 	}
@@ -62,13 +135,8 @@ func validate(c Config) error {
 			return errors.New("请上传含 index.html 的站点压缩包")
 		}
 	case "reverse":
-		u, e := url.Parse(c.Upstream)
-		if e != nil || !match("https?://[a-zA-Z0-9.-]+:[0-9]{1,5}", c.Upstream) || u.Hostname() == "" || u.Port() == fmt.Sprint(c.Port) || u.Port() == "7891" {
-			return errors.New("请输入后端地址，例如 http://127.0.0.1:8080，避免回环及管理端口")
-		}
-		panel := os.Getenv("NAVIE_ADDR")
-		if panel != "" && strings.HasSuffix(panel, ":"+u.Port()) {
-			return errors.New("不能转发至管理端口")
+		if e := validateUpstream(c.Upstream, c.Domain, c.Port); e != nil {
+			return e
 		}
 	default:
 		return errors.New("网站模式无效")
@@ -87,9 +155,11 @@ func validate(c Config) error {
 	}
 	return nil
 }
+
 func render(c Config, site string) []byte {
+	c.Domain = strings.ToLower(strings.TrimSpace(c.Domain))
 	var b bytes.Buffer
-	fmt.Fprintln(&b, "{\n admin unix//run/navie-core/admin.sock\n auto_https disable_redirects\n acme_ca https://acme-v02.api.letsencrypt.org/directory\n}")
+	fmt.Fprintln(&b, "{\n admin unix//run/navie-core/admin.sock\n auto_https disable_redirects\n acme_ca https://acme-v02.api.letsencrypt.org/directory\n grace_period 10s\n}")
 	fmt.Fprintf(&b, ":%d, %s:%d {\n", c.Port, c.Domain, c.Port)
 	if c.Cert == "file" {
 		fmt.Fprintf(&b, " tls %s %s\n", c.Chain, c.Key)
@@ -105,13 +175,19 @@ func render(c Config, site string) []byte {
 		fmt.Fprintf(&b, "  forward_proxy {\n%s\n   hide_ip\n   hide_via\n   probe_resistance\n  }\n", strings.Join(lines, "\n"))
 	}
 	if c.Mode == "reverse" {
-		fmt.Fprintln(&b, "  reverse_proxy "+c.Upstream)
+		u, _ := url.Parse(c.Upstream)
+		if u != nil && !isLocalHost(u.Hostname(), c.Domain) {
+			fmt.Fprintf(&b, "  reverse_proxy %s {\n   header_up Host {upstream_hostport}\n  }\n", c.Upstream)
+		} else {
+			fmt.Fprintln(&b, "  reverse_proxy "+c.Upstream)
+		}
 	} else {
 		fmt.Fprintln(&b, "  root * /var/lib/navie/public/"+site+"\n  file_server")
 	}
 	fmt.Fprintln(&b, " }\n}")
 	return b.Bytes()
 }
+
 func atomic(p string, b []byte, m os.FileMode) error {
 	tmp := p + "." + token()
 	if e := os.WriteFile(tmp, b, m); e != nil {
@@ -123,6 +199,7 @@ func atomic(p string, b []byte, m os.FileMode) error {
 	}
 	return os.Rename(tmp, p)
 }
+
 func command(timeout time.Duration, name string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -138,6 +215,7 @@ var service = systemService
 var running = isRunning
 var health = checkHealth
 var verify = probeSite
+var portFree = isPortFree
 
 func systemService(op string) error {
 	if runtime.GOOS != "linux" {
@@ -158,6 +236,7 @@ func systemService(op string) error {
 	}
 	return nil
 }
+
 func isRunning() bool {
 	if runtime.GOOS != "linux" {
 		return false
@@ -165,7 +244,49 @@ func isRunning() bool {
 	_, e := command(3*time.Second, "systemctl", "is-active", "--quiet", "navie-core.service")
 	return e == nil
 }
-func free(port int) bool {
+
+// Check listening sockets in /proc/net/tcp{,6} so unprivileged panel processes
+// can accurately detect privileged ports like 80 and 443 without CAP_NET_BIND_SERVICE.
+func procListening(port int, files ...string) (inUse bool, ok bool) {
+	readable := false
+	for _, f := range files {
+		fd, err := os.Open(f)
+		if err != nil {
+			continue
+		}
+		readable = true
+		sc := bufio.NewScanner(fd)
+		first := true
+		for sc.Scan() {
+			if first {
+				first = false
+				continue
+			}
+			fields := strings.Fields(sc.Text())
+			if len(fields) < 4 || fields[3] != "0A" {
+				continue
+			}
+			_, portHex, found := strings.Cut(fields[1], ":")
+			if !found {
+				continue
+			}
+			p, err := strconv.ParseUint(portHex, 16, 16)
+			if err == nil && int(p) == port {
+				fd.Close()
+				return true, true
+			}
+		}
+		fd.Close()
+	}
+	return false, readable
+}
+
+func isPortFree(port int) bool {
+	if runtime.GOOS == "linux" {
+		if inUse, ok := procListening(port, "/proc/net/tcp", "/proc/net/tcp6"); ok {
+			return !inUse
+		}
+	}
 	l, e := net.Listen("tcp", fmt.Sprintf(":%d", port))
 	if e != nil {
 		return false
@@ -173,19 +294,43 @@ func free(port int) bool {
 	l.Close()
 	return true
 }
+
+func tcpReachable(port int) bool {
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 2*time.Second)
+	if err != nil {
+		return false
+	}
+	conn.Close()
+	return true
+}
+
 func ports() map[int]bool {
 	p := map[int]bool{}
 	for _, x := range []int{80, 443, 8443} {
-		p[x] = free(x)
+		p[x] = portFree(x)
 	}
 	return p
 }
+
+func probeTLSConfig(c Config) *tls.Config {
+	pool, err := x509.SystemCertPool()
+	if err != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
+	if c.Cert == "file" && c.Chain != "" {
+		if pemData, err := os.ReadFile(c.Chain); err == nil {
+			pool.AppendCertsFromPEM(pemData)
+		}
+	}
+	return &tls.Config{ServerName: c.Domain, RootCAs: pool}
+}
+
 func probeSite(c Config) error {
 	addr := fmt.Sprintf("127.0.0.1:%d", c.Port)
 	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp", addr)
 	}
-	tr := &http.Transport{DialContext: dial, TLSClientConfig: &tls.Config{ServerName: c.Domain}, DisableKeepAlives: true}
+	tr := &http.Transport{DialContext: dial, TLSClientConfig: probeTLSConfig(c), DisableKeepAlives: true}
 	client := http.Client{Transport: tr, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	res, e := client.Get(fmt.Sprintf("https://%s:%d/", c.Domain, c.Port))
 	if e != nil {
@@ -193,87 +338,113 @@ func probeSite(c Config) error {
 	}
 	res.Body.Close()
 	if res.StatusCode >= 500 {
-		return fmt.Errorf("网站 HTTP %d", res.StatusCode)
-	}
-	for _, a := range c.Accounts {
-		if active(a) {
-			conn, e := tls.DialWithDialer(&net.Dialer{Timeout: 4 * time.Second}, "tcp", addr, &tls.Config{ServerName: c.Domain})
-			if e != nil {
-				return e
-			}
-			defer conn.Close()
-			conn.SetDeadline(time.Now().Add(6 * time.Second))
-			fmt.Fprintf(conn, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Basic %s\r\n\r\n", base64.StdEncoding.EncodeToString([]byte(a.Name+":"+a.Password)))
-			buf := make([]byte, 12)
-			if _, e = io.ReadFull(conn, buf); e != nil || !strings.HasSuffix(string(buf), " 200") {
-				return errors.New("认证代理检查失败，请检查出站连接")
-			}
-			break
+		if c.Mode == "reverse" {
+			return fmt.Errorf("反代后端返回 HTTP %d，请检查后端地址", res.StatusCode)
 		}
+		return fmt.Errorf("网站 HTTP %d", res.StatusCode)
 	}
 	return nil
 }
+
 func checkHealth(c Config) error {
+	attempts := 12
+	delay := 1500 * time.Millisecond
+	if c.Cert == "auto" {
+		attempts = 20
+		delay = 2 * time.Second
+	}
 	var e error
-	for i := 0; i < 12; i++ {
+	for i := 0; i < attempts; i++ {
 		if e = verify(c); e == nil {
 			return nil
 		}
-		time.Sleep(2 * time.Second)
+		time.Sleep(delay)
 	}
 	return e
 }
 
+func retryVerify(c Config, attempts int, delay time.Duration) error {
+	var e error
+	for i := 0; i < attempts; i++ {
+		if e = verify(c); e == nil {
+			return nil
+		}
+		if i+1 < attempts {
+			time.Sleep(delay)
+		}
+	}
+	return e
+}
+
+func isTLSPendingErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "tls:") || strings.Contains(s, "x509:") || strings.Contains(s, "handshake") || strings.Contains(s, "eof")
+}
+
 const conf = "core/Caddyfile"
 
-func apply(c Config) error {
+func apply(c Config) (string, error) {
+	c.Domain = strings.ToLower(strings.TrimSpace(c.Domain))
 	if e := validate(c); e != nil {
-		return e
+		return "", e
 	}
 	if !exists("core/caddy") {
-		return errors.New("请先在核心管理中安装 Linux 核心")
+		return "", errors.New("请先在核心管理中安装 Linux 核心")
 	}
-	old := current()
+	old, err := current()
+	if err != nil {
+		return "", err
+	}
 	live := running()
-	if (!live || old.Port != c.Port) && !free(c.Port) {
-		return errors.New("端口已占用，请改用独立端口或先迁移原站")
+	if (!live || old.Port != c.Port) && !portFree(c.Port) {
+		return "", errors.New("端口已占用，请改用独立端口或先迁移原站")
 	}
 	site := c.Bundle
 	if c.Mode == "template" {
 		var e error
 		site, e = publish(c)
 		if e != nil {
-			return e
+			return "", e
 		}
 	}
 	next := render(c, site)
 	prev, err := os.ReadFile(conf)
 	if err != nil && !os.IsNotExist(err) {
-		return err
+		return "", err
 	}
 	if e := atomic("core/candidate", next, 0640); e != nil {
-		return e
+		return "", e
 	}
 	if e := service("start-check"); e != nil {
-		return e
+		return "", e
 	}
 	if e := atomic(conf, next, 0640); e != nil {
-		return e
+		return "", e
 	}
 	op := "start"
 	if live {
 		op = "reload"
 	}
+	var warn string
 	e := service(op)
 	if e == nil {
 		e = health(c)
+		if e != nil && c.Cert == "auto" && running() && tcpReachable(c.Port) && isTLSPendingErr(e) {
+			warn = "配置已保存并启动核心，但自动证书仍在签发中；请确认域名已解析到本机且 443/80 端口可达，稍后刷新查看证书状态"
+			e = nil
+		}
 	}
 	if e == nil {
 		d, _ := json.Marshal(c)
 		e = set("config", string(d))
 	}
 	if e == nil {
-		return nil
+		gcPublic(site, c.Bundle)
+		gcCerts(c)
+		return warn, nil
 	}
 	var re error
 	if prev != nil {
@@ -281,7 +452,7 @@ func apply(c Config) error {
 		if re == nil && live {
 			re = service("reload-or-restart")
 			if re == nil {
-				re = verify(old)
+				re = retryVerify(old, 5, time.Second)
 			}
 		}
 	} else {
@@ -293,15 +464,19 @@ func apply(c Config) error {
 		}
 	}
 	if re != nil {
-		return fmt.Errorf("%v；恢复失败：%v", e, re)
+		return "", fmt.Errorf("%v；恢复失败：%v", e, re)
 	}
-	return fmt.Errorf("%v；已恢复原配置", e)
+	return "", fmt.Errorf("%v；已恢复原配置", e)
 }
+
 func expire() error {
 	if !exists(conf) || !running() {
 		return nil
 	}
-	c := current()
+	c, err := current()
+	if err != nil {
+		return err
+	}
 	data, e := os.ReadFile(conf)
 	if e != nil {
 		return e
@@ -328,14 +503,22 @@ func expire() error {
 	}
 	return nil
 }
+
 func scheduler() {
 	ticker := time.NewTicker(10 * time.Second)
 	for ; ; <-ticker.C {
 		if lock.TryLock() {
-			if e := expire(); e != nil {
-				last = "到期处理失败：" + e.Error()
-			}
-			lock.Unlock()
+			func() {
+				defer lock.Unlock()
+				defer func() {
+					if rec := recover(); rec != nil {
+						setLast("expire", fmt.Errorf("异常：%v", rec))
+					}
+				}()
+				if e := expire(); e != nil {
+					setLast("到期处理", e)
+				}
+			}()
 		}
 	}
 }

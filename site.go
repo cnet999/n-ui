@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 func publish(c Config) (string, error) {
@@ -24,10 +25,11 @@ func publish(c Config) (string, error) {
 	}
 	return id, atomic(dir+"/index.html", b.Bytes(), 0640)
 }
+
 func unpack(r io.Reader) (id string, err error) {
 	data, e := io.ReadAll(r)
 	if e != nil {
-		return "", e
+		return "", readLimitedError(e)
 	}
 	z, e := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if e != nil || len(z.File) > 4000 {
@@ -80,4 +82,26 @@ func unpack(r io.Reader) (id string, err error) {
 		return "", errors.New("ZIP 根目录需要 index.html")
 	}
 	return id, nil
+}
+
+func gcPublic(keep ...string) {
+	entries, err := os.ReadDir("public")
+	if err != nil {
+		return
+	}
+	protected := map[string]bool{}
+	for _, k := range keep {
+		if k != "" {
+			protected[k] = true
+		}
+	}
+	cutoff := time.Now().Add(-10 * time.Minute)
+	for _, ent := range entries {
+		if !ent.IsDir() || protected[ent.Name()] || !match("[a-f0-9]{48}", ent.Name()) {
+			continue
+		}
+		if info, err := ent.Info(); err == nil && info.ModTime().Before(cutoff) {
+			_ = os.RemoveAll(filepath.Join("public", ent.Name()))
+		}
+	}
 }

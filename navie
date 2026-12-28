@@ -46,7 +46,7 @@ check_access() {
   # were checked before writing the config. Do not rely on external DNS.
   for _ in {1..10}; do
     if systemctl is-active --quiet navie.service \
-      && curl -kfSs --noproxy '*' --max-time 2 -H "Host: $host:$port" "$scheme://$target:$port/" 2> /dev/null | grep -q 'id="app"'; then
+      && curl -gkfSs --noproxy '*' --max-time 2 -H "Host: $host:$port" "$scheme://$target:$port/" 2> /dev/null | grep -q 'id="app"'; then
       return 0
     fi
     sleep 1
@@ -120,7 +120,7 @@ case "${1:-help}" in
     apt-get update
     apt-get install -y golang-go git build-essential
     if [[ ! -x $home/.acme.sh/acme.sh ]]; then
-      as_panel bash -ec 'umask 077; tmp=$(mktemp -d); cd "$tmp"; curl -fsSL https://github.com/acmesh-official/acme.sh/archive/refs/tags/3.1.8.tar.gz -o acme.tar.gz; tar -xzf acme.tar.gz; cd acme.sh-3.1.8; ./acme.sh --install --nocron --no-profile --home "$HOME/.acme.sh"'
+      as_panel bash -ec 'umask 077; tmp=$(mktemp -d); trap '\''rm -rf -- "$tmp"'\'' EXIT; cd "$tmp"; curl -fsSL https://github.com/acmesh-official/acme.sh/archive/refs/tags/3.1.8.tar.gz -o acme.tar.gz; tar -xzf acme.tar.gz; cd acme.sh-3.1.8; ./acme.sh --install --nocron --no-profile --home "$HOME/.acme.sh"'
     fi
     systemctl restart navie.service
     ;;

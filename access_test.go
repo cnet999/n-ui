@@ -133,3 +133,52 @@ func TestMenuTLS(t *testing.T) {
 		t.Fatal("expired certificate")
 	}
 }
+
+func TestTLSReload(t *testing.T) {
+	dir := t.TempDir()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	private, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(dir, "key.pem")
+	certPath := filepath.Join(dir, "cert.pem")
+	os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: private}), 0600)
+	writeCert := func(serial int64, mod time.Time) {
+		t.Helper()
+		tmpl := &x509.Certificate{SerialNumber: big.NewInt(serial), DNSNames: []string{"admin.example.org"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600)
+		os.Chtimes(certPath, mod, mod)
+	}
+	t1 := time.Now().Add(-2 * time.Minute)
+	writeCert(101, t1)
+	r, err := newCertReloader(certPath, keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.checkInterval = 0
+	c1, err := r.get(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf1, _ := x509.ParseCertificate(c1.Certificate[0])
+	if leaf1.SerialNumber.Int64() != 101 {
+		t.Fatalf("expected serial 101, got %d", leaf1.SerialNumber.Int64())
+	}
+	writeCert(202, time.Now())
+	c2, err := r.get(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf2, _ := x509.ParseCertificate(c2.Certificate[0])
+	if leaf2.SerialNumber.Int64() != 202 {
+		t.Fatalf("expected reloaded serial 202, got %d", leaf2.SerialNumber.Int64())
+	}
+}

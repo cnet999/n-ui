@@ -12,5 +12,5 @@ PrivateNetwork=yes
 ProtectSystem=strict
 ProtectHome=yes
 NoNewPrivileges=yes
-InaccessiblePaths=-/var/lib/navie/.acme.sh -/var/lib/navie/panel.db
+InaccessiblePaths=-/var/lib/navie/.acme.sh -/var/lib/navie/panel.db -/var/lib/navie/panel.db-journal -/var/lib/navie/panel.db-wal -/var/lib/navie/panel.db-shm
 TimeoutStartSec=30

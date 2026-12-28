@@ -3,12 +3,22 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"golang.org/x/crypto/bcrypt"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -16,15 +26,20 @@ import (
 
 func TestApplyRollback(t *testing.T) {
 	fixture(t)
-	origService, origRunning, origHealth, origVerify := service, running, health, verify
-	defer func() { service, running, health, verify = origService, origRunning, origHealth, origVerify }()
+	origService, origRunning, origHealth, origVerify, origFree := service, running, health, verify, portFree
+	defer func() {
+		service, running, health, verify, portFree = origService, origRunning, origHealth, origVerify, origFree
+	}()
 	if e := os.Mkdir("core", 0750); e != nil {
 		t.Fatal(e)
 	}
 	if e := atomic("core/caddy", []byte("fixture"), 0750); e != nil {
 		t.Fatal(e)
 	}
-	c := current()
+	c, err := current()
+	if err != nil {
+		t.Fatal(err)
+	}
 	c.Domain = "test.example.org"
 	c.Title = "old"
 	data, _ := json.Marshal(c)
@@ -36,25 +51,36 @@ func TestApplyRollback(t *testing.T) {
 	}
 	var actions []string
 	running = func() bool { return true }
+	portFree = func(int) bool { return true }
 	service = func(s string) error { actions = append(actions, s); return nil }
 	health = func(Config) error { return errors.New("health failure") }
+	verifyCalls := 0
 	verify = func(c Config) error {
 		if c.Title != "old" {
 			t.Fatal("wrong recovery target")
 		}
+		verifyCalls++
+		if verifyCalls < 2 {
+			return errors.New("still restarting")
+		}
 		return nil
 	}
 	c.Title = "next"
-	if e := apply(c); e == nil || !strings.Contains(e.Error(), "已恢复") {
+	if _, e := apply(c); e == nil || !strings.Contains(e.Error(), "已恢复") {
 		t.Fatalf("rollback: %v", e)
 	}
 	d, _ := os.ReadFile(conf)
-	if string(d) != "old" || current().Title != "old" || strings.Join(actions, ",") != "start-check,reload,reload-or-restart" {
-		t.Fatal(actions, string(d))
+	got, _ := current()
+	if string(d) != "old" || got.Title != "old" || strings.Join(actions, ",") != "start-check,reload,reload-or-restart" || verifyCalls != 2 {
+		t.Fatal(actions, string(d), verifyCalls)
 	}
 	health = func(Config) error { return nil }
-	if e := apply(c); e != nil || current().Title != "next" {
+	if _, e := apply(c); e != nil {
 		t.Fatal(e)
+	}
+	got, _ = current()
+	if got.Title != "next" {
+		t.Fatal(got.Title)
 	}
 }
 
@@ -64,8 +90,16 @@ func fixture(t *testing.T) {
 	if e := openDB(); e != nil {
 		t.Fatal(e)
 	}
+	auth.Lock()
+	clear(sessions)
+	clear(attempts)
+	auth.Unlock()
+	taskMu.Lock()
+	currentJob = nil
+	taskMu.Unlock()
 	t.Cleanup(func() { db.Close() })
 }
+
 func TestSessions(t *testing.T) {
 	fixture(t)
 	local = true
@@ -94,9 +128,9 @@ func TestSessions(t *testing.T) {
 			t.Fatal("leaked secret")
 		}
 	}
-	c := current()
+	c, _ := current()
 	c.Domain = "app.example.org"
-	c.Accounts = []Account{{Name: "a", Password: "hidden-password", Enabled: true}}
+	c.Accounts = []Account{{ID: "acc1", Name: "a", Password: "hidden-password", Enabled: true}}
 	b, _ := json.Marshal(c)
 	set("config", string(b))
 	call("state", "", 401)
@@ -114,18 +148,144 @@ func TestSessions(t *testing.T) {
 		t.Fatal("missing embedded UI")
 	}
 }
+
+func TestLoginRateLimitPerIPAndPasswordChange(t *testing.T) {
+	fixture(t)
+	local = true
+	pw, _ := bcrypt.GenerateFromPassword([]byte("initial-password"), bcrypt.MinCost)
+	set("admin", string(pw))
+	h := routes()
+
+	post := func(op, body, ip string, cookie *http.Cookie) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/"+op, strings.NewReader(body))
+		req.RemoteAddr = ip + ":54321"
+		req.Header.Set("X-Navie", "1")
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+
+	// Exhaust 8 failures from IP A.
+	for i := 0; i < 8; i++ {
+		if w := post("login", `{"Password":"wrong"}`, "192.0.2.10", nil); w.Code != 400 {
+			t.Fatalf("attempt %d: %d", i, w.Code)
+		}
+	}
+	// IP A is now locked out.
+	if w := post("login", `{"Password":"initial-password"}`, "192.0.2.10", nil); w.Code != 400 || !strings.Contains(w.Body.String(), "登录尝试过多") {
+		t.Fatalf("expected IP A lockout, got %d %s", w.Code, w.Body.String())
+	}
+	// IP B must still be able to log in.
+	w1 := post("login", `{"Password":"initial-password"}`, "192.0.2.20", nil)
+	if w1.Code != 200 {
+		t.Fatalf("IP B blocked by IP A failures: %d %s", w1.Code, w1.Body.String())
+	}
+	cookieB1 := w1.Result().Cookies()[0]
+
+	// Create a second session from IP C.
+	w2 := post("login", `{"Password":"initial-password"}`, "192.0.2.30", nil)
+	if w2.Code != 200 {
+		t.Fatalf("IP C login failed: %d", w2.Code)
+	}
+	cookieC := w2.Result().Cookies()[0]
+
+	// Oversized login payload rejected cleanly.
+	big := strings.Repeat("a", 80<<10)
+	if w := post("login", big, "192.0.2.40", nil); w.Code != 400 {
+		t.Fatalf("oversized login: %d", w.Code)
+	}
+
+	// Change password using IP B's session.
+	if w := post("password", `{"Current":"wrong","Next":"brand-new-password-123"}`, "192.0.2.20", cookieB1); w.Code != 400 {
+		t.Fatalf("wrong current pwd should fail: %d", w.Code)
+	}
+	if w := post("password", `{"Current":"initial-password","Next":"short"}`, "192.0.2.20", cookieB1); w.Code != 400 {
+		t.Fatalf("short new pwd should fail: %d", w.Code)
+	}
+	wp := post("password", `{"Current":"initial-password","Next":"brand-new-password-123"}`, "192.0.2.20", cookieB1)
+	if wp.Code != 200 || len(wp.Result().Cookies()) != 1 {
+		t.Fatalf("password change failed: %d %s", wp.Code, wp.Body.String())
+	}
+	newCookieB := wp.Result().Cookies()[0]
+
+	// Old session C must be revoked, while rotated session B works.
+	if w := post("state", "", "192.0.2.30", cookieC); w.Code != 401 {
+		t.Fatalf("expected old session revoked, got %d", w.Code)
+	}
+	if w := post("state", "", "192.0.2.20", newCookieB); w.Code != 200 {
+		t.Fatalf("expected rotated session valid, got %d", w.Code)
+	}
+	// New password works for fresh login.
+	if w := post("login", `{"Password":"brand-new-password-123"}`, "192.0.2.30", nil); w.Code != 200 {
+		t.Fatalf("login with new password failed: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestAccountRenamePreservesPassword(t *testing.T) {
+	fixture(t)
+	local = true
+	origService, origRunning, origHealth, origFree := service, running, health, portFree
+	defer func() { service, running, health, portFree = origService, origRunning, origHealth, origFree }()
+	running = func() bool { return true }
+	portFree = func(int) bool { return true }
+	service = func(string) error { return nil }
+	health = func(Config) error { return nil }
+	_ = os.Mkdir("core", 0750)
+	_ = atomic("core/caddy", []byte("bin"), 0750)
+
+	pw, _ := bcrypt.GenerateFromPassword([]byte("test-password"), bcrypt.MinCost)
+	set("admin", string(pw))
+	c, _ := current()
+	c.Domain = "app.example.org"
+	c.Accounts = []Account{{ID: "id-1", Name: "alice", Password: "secret-password-1234", Enabled: true}}
+	b, _ := json.Marshal(c)
+	set("config", string(b))
+
+	h := routes()
+	loginReq := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/login", strings.NewReader(`{"Password":"test-password"}`))
+	loginReq.Header.Set("X-Navie", "1")
+	lw := httptest.NewRecorder()
+	h.ServeHTTP(lw, loginReq)
+	cookie := lw.Result().Cookies()[0]
+
+	rev, _ := revision()
+	c.Accounts[0].Name = "alice-renamed"
+	c.Accounts[0].Password = ""
+	payload, _ := json.Marshal(map[string]any{"Config": c, "Revision": rev})
+	req := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/apply", bytes.NewReader(payload))
+	req.Header.Set("X-Navie", "1")
+	req.AddCookie(cookie)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != 200 {
+		t.Fatalf("rename apply failed: %d %s", w.Code, w.Body.String())
+	}
+	saved, _ := current()
+	if len(saved.Accounts) != 1 || saved.Accounts[0].Name != "alice-renamed" || saved.Accounts[0].Password != "secret-password-1234" {
+		t.Fatalf("unexpected saved account: %+v", saved.Accounts)
+	}
+}
+
 func TestAccess(t *testing.T) {
 	fixture(t)
-	c := current()
-	c.Domain = "app.example.org"
-	c.Accounts = []Account{{"a", "password-12345", "", true}, {"b", "password-56789", time.Now().Add(-time.Minute).Format(time.RFC3339), true}}
+	c, _ := current()
+	c.Domain = "App.Example.ORG"
+	c.Accounts = []Account{{ID: "1", Name: "a", Password: "password-12345", Enabled: true}, {ID: "2", Name: "b", Password: "password-56789", Expires: time.Now().Add(-time.Minute).Format(time.RFC3339), Enabled: true}}
 	if e := validate(c); e != nil {
 		t.Fatal(e)
 	}
 	s := string(render(c, "site"))
-	if strings.Count(s, "basic_auth") != 1 || !strings.Contains(s, "basic_auth a") {
+	if strings.Count(s, "basic_auth") != 1 || !strings.Contains(s, "basic_auth a") || !strings.Contains(s, "grace_period 10s") || !strings.Contains(s, "app.example.org:443") {
 		t.Fatal(s)
 	}
+	c.Domain = "site.xn--fiqs8s"
+	if e := validate(c); e != nil {
+		t.Fatalf("punycode TLD should pass: %v", e)
+	}
+	c.Domain = "app.example.org"
 	c.Accounts[0].Enabled = false
 	s = string(render(c, "site"))
 	if strings.Contains(s, "forward_proxy") || !strings.Contains(s, "file_server") {
@@ -137,13 +297,38 @@ func TestAccess(t *testing.T) {
 	}
 	c.Accounts = nil
 	c.Mode = "reverse"
-	c.Upstream = "http://127.0.0.1:8080"
-	if validate(c) != nil {
-		t.Fatal("valid backend")
+	for _, okUpstream := range []string{
+		"http://127.0.0.1:8080",
+		"http://[::1]:8080",
+		"https://example.org",
+		"https://example.org:443",
+	} {
+		c.Upstream = okUpstream
+		if e := validate(c); e != nil {
+			t.Fatalf("valid upstream %q rejected: %v", okUpstream, e)
+		}
 	}
-	c.Upstream = "http://localhost:7891"
-	if validate(c) == nil {
-		t.Fatal("panel exposed")
+	c.Upstream = "https://example.org"
+	if out := string(render(c, "site")); !strings.Contains(out, "header_up Host {upstream_hostport}") {
+		t.Fatalf("external reverse_proxy missing Host header_up: %s", out)
+	}
+	c.Upstream = "http://127.0.0.1:8080"
+	if out := string(render(c, "site")); strings.Contains(out, "header_up Host") {
+		t.Fatalf("local reverse_proxy should preserve original Host: %s", out)
+	}
+	for _, badUpstream := range []string{
+		"http://localhost:7891",
+		"http://127.0.0.1:07891",
+		"http://127.0.0.1:443",
+		"https://app.example.org:443",
+		"https://example.org/path",
+		"ftp://example.org:21",
+		"https://example.org\n}",
+	} {
+		c.Upstream = badUpstream
+		if validate(c) == nil {
+			t.Fatalf("bad upstream %q should be rejected", badUpstream)
+		}
 	}
 	c.Mode = "template"
 	c.Title = "<script>alert(1)</script>"
@@ -156,6 +341,191 @@ func TestAccess(t *testing.T) {
 		t.Fatal("template escape")
 	}
 }
+
+func TestProcListening(t *testing.T) {
+	dir := t.TempDir()
+	tcp4 := filepath.Join(dir, "tcp")
+	tcp6 := filepath.Join(dir, "tcp6")
+	os.WriteFile(tcp4, []byte(strings.Join([]string{
+		"  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
+		"   0: 00000000:01BB 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12345",
+		"   1: 0100007F:0050 0100007F:C350 01 00000000:00000000 00:00000000 00000000     0        0 12346",
+	}, "\n")+"\n"), 0644)
+	os.WriteFile(tcp6, []byte(strings.Join([]string{
+		"  sl  local_address                         remote_address                        st",
+		"   0: 00000000000000000000000000000000:20FB 00000000000000000000000000000000:0000 0A",
+	}, "\n")+"\n"), 0644)
+
+	if inUse, ok := procListening(443, tcp4, tcp6); !ok || !inUse {
+		t.Fatalf("port 443 should be detected in use: inUse=%v ok=%v", inUse, ok)
+	}
+	if inUse, ok := procListening(8443, tcp4, tcp6); !ok || !inUse {
+		t.Fatalf("port 8443 IPv6 should be detected in use: inUse=%v ok=%v", inUse, ok)
+	}
+	if inUse, ok := procListening(80, tcp4, tcp6); !ok || inUse {
+		t.Fatalf("port 80 ESTABLISHED should NOT count as listening: inUse=%v ok=%v", inUse, ok)
+	}
+	if inUse, ok := procListening(9443, tcp4, tcp6); !ok || inUse {
+		t.Fatalf("port 9443 should be free: inUse=%v ok=%v", inUse, ok)
+	}
+}
+
+func TestProbeSelfSignedCert(t *testing.T) {
+	dir := t.TempDir()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privBytes, _ := x509.MarshalECPrivateKey(key)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(7),
+		DNSNames:     []string{"self.example.org"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: privBytes})
+	chainPath := filepath.Join(dir, "fullchain.pem")
+	keyPath := filepath.Join(dir, "key.pem")
+	os.WriteFile(chainPath, certPEM, 0600)
+	os.WriteFile(keyPath, keyPEM, 0600)
+
+	pair, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statusCode := 200
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(statusCode)
+	}))
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{pair}}
+	srv.StartTLS()
+	defer srv.Close()
+
+	_, portStr, _ := net.SplitHostPort(srv.Listener.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	cfg := Config{Domain: "self.example.org", Port: port, Cert: "file", Chain: chainPath, Key: keyPath, Mode: "reverse"}
+	if err := probeSite(cfg); err != nil {
+		t.Fatalf("self-signed cert probe should pass: %v", err)
+	}
+	statusCode = 502
+	if err := probeSite(cfg); err == nil || !strings.Contains(err.Error(), "反代后端返回 HTTP 502") {
+		t.Fatalf("expected 502 reverse proxy error, got %v", err)
+	}
+}
+
+func TestCheckPluginOption(t *testing.T) {
+	cfScript := []byte("dns_cf_info='CloudFlare\nOptions:\n  CF_Key API Key\n  CF_Email Email\nOptionsAlt:\n  CF_Token API Token\n  CF_Account_ID Account ID\n'\n")
+	aliScript := []byte("dns_ali_info='Ali\nOptions:\nAli_Key Key\n\tAli_Secret Secret\n'\n")
+	hwScript := []byte("dns_huaweicloud_info='Huawei\nOptions:\n HUAWEICLOUD_Username User\n'\nHUAWEICLOUD_Region=$(_readaccountconf_mutable HUAWEICLOUD_Region)\n")
+
+	for _, tc := range []struct {
+		script []byte
+		key    string
+		want   bool
+	}{
+		{cfScript, "CF_Token", true},
+		{cfScript, "CF_Account_ID", true},
+		{aliScript, "Ali_Key", true},
+		{aliScript, "Ali_Secret", true},
+		{hwScript, "HUAWEICLOUD_Username", true},
+		{hwScript, "HUAWEICLOUD_Region", true},
+		{cfScript, "LD_PRELOAD", false},
+		{cfScript, "BASH_ENV", false},
+		{cfScript, "HTTP_PROXY", false},
+		{cfScript, "UNDECLARED_Key", false},
+	} {
+		if got := checkPluginOption(tc.script, tc.key); got != tc.want {
+			t.Errorf("checkPluginOption(%q) = %v, want %v", tc.key, got, tc.want)
+		}
+	}
+}
+
+func TestAsyncTaskNonBlocking(t *testing.T) {
+	fixture(t)
+	local = true
+	pw, _ := bcrypt.GenerateFromPassword([]byte("test-password"), bcrypt.MinCost)
+	set("admin", string(pw))
+	h := routes()
+
+	loginReq := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/login", strings.NewReader(`{"Password":"test-password"}`))
+	loginReq.Header.Set("X-Navie", "1")
+	lw := httptest.NewRecorder()
+	h.ServeHTTP(lw, loginReq)
+	cookie := lw.Result().Cookies()[0]
+
+	release := make(chan struct{})
+	job, err := startTask("dns", "starting", func(update func(string)) (any, error) {
+		update("working")
+		<-release
+		return map[string]string{"Chain": "/var/lib/navie/certs/dns-a.org/fullchain.pem"}, nil
+	})
+	if err != nil || !job.Running {
+		t.Fatalf("startTask failed: %+v %v", job, err)
+	}
+	// Concurrent task must be rejected with errTaskBusy.
+	if _, err := startTask("install", "dup", func(func(string)) (any, error) { return nil, nil }); !errors.Is(err, errTaskBusy) {
+		t.Fatalf("expected errTaskBusy, got %v", err)
+	}
+	// /api/state must still respond immediately with 200 while task is running.
+	req := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/state", nil)
+	req.Header.Set("X-Navie", "1")
+	req.AddCookie(cookie)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"running":true`) {
+		t.Fatalf("state blocked or missing task: %d %s", w.Code, w.Body.String())
+	}
+
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if st := getTask(); st != nil && st.Done {
+			if st.Error != "" || st.Result == nil {
+				t.Fatalf("unexpected finished task: %+v", st)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("task did not finish in time")
+}
+
+func TestGCUnusedDirs(t *testing.T) {
+	fixture(t)
+	oldTime := time.Now().Add(-30 * time.Minute)
+	activeSite := strings.Repeat("a", 48)
+	staleSite := strings.Repeat("b", 48)
+	recentSite := strings.Repeat("c", 48)
+	for _, id := range []string{activeSite, staleSite, recentSite} {
+		_ = os.MkdirAll(filepath.Join("public", id), 0750)
+	}
+	_ = os.Chtimes(filepath.Join("public", staleSite), oldTime, oldTime)
+	gcPublic(activeSite)
+	if !exists(filepath.Join("public", activeSite)) || !exists(filepath.Join("public", recentSite)) || exists(filepath.Join("public", staleSite)) {
+		t.Fatal("gcPublic did not clean expected directories")
+	}
+
+	activeCert := strings.Repeat("d", 48)
+	staleCert := strings.Repeat("e", 48)
+	dnsDir := "dns-app.example.org"
+	for _, id := range []string{activeCert, staleCert, dnsDir} {
+		_ = os.MkdirAll(filepath.Join("certs", id), 0750)
+	}
+	_ = os.Chtimes(filepath.Join("certs", staleCert), oldTime, oldTime)
+	_ = os.Chtimes(filepath.Join("certs", dnsDir), oldTime, oldTime)
+	gcCerts(Config{Domain: "app.example.org", Chain: "/var/lib/navie/certs/" + activeCert + "/fullchain.pem"})
+	if !exists(filepath.Join("certs", activeCert)) || !exists(filepath.Join("certs", dnsDir)) || exists(filepath.Join("certs", staleCert)) {
+		t.Fatal("gcCerts did not clean expected directories")
+	}
+}
+
 func TestZip(t *testing.T) {
 	t.Chdir(t.TempDir())
 	for _, name := range []string{"index.html", "../index.html", "a/../../index.html", ".env", "sub/index.html"} {
@@ -170,11 +540,32 @@ func TestZip(t *testing.T) {
 		}
 	}
 }
+
 func TestCore(t *testing.T) {
 	if !tagOK("v2.11.7-naive2") || tagOK("v2.3.1-naive;exit") {
 		t.Fatal("tag")
 	}
 	if _, e := arch([]byte("fake")); e == nil {
 		t.Fatal("accepted invalid binary")
+	}
+	args := buildCoreArgs("v2.11.7", "0123456789abcdef0123456789abcdef01234567", "/tmp/caddy")
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "github.com/caddyserver/forwardproxy@caddy2=github.com/klzgrad/forwardproxy@0123456789abcdef0123456789abcdef01234567") {
+		t.Fatalf("unexpected buildCoreArgs: %s", joined)
+	}
+	rel := Release{
+		Tag: "v2.11.7-naive2",
+		Assets: []struct {
+			Name, Digest string
+			URL          string `json:"browser_download_url"`
+		}{
+			{Name: "caddy-forwardproxy-naive.tar.xz", URL: "https://example/amd64"},
+		},
+	}
+	if name, _, _, ok := selectAsset(rel, "amd64"); !ok || name != "caddy-forwardproxy-naive.tar.xz" {
+		t.Fatalf("amd64 should select generic tarball: %v %s", ok, name)
+	}
+	if _, _, _, ok := selectAsset(rel, "arm64"); ok {
+		t.Fatal("arm64 must not select generic amd64 tarball")
 	}
 }
