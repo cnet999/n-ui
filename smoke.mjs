@@ -27,22 +27,33 @@ try {
   const click = name => page.getByRole('button', { name, exact: true }).click()
   await click('登录')
   await page.locator('.hero').waitFor()
-  await page.locator('.line', { hasText: '面板版本' }).getByText('1.2.0').waitFor()
+  await page.locator('.line', { hasText: '面板版本' }).getByText('1.3.0').waitFor()
   await page.locator('.line', { hasText: 'UDP 端口 (QUIC)' }).waitFor()
 
-  // Test Panel Settings: 2FA QR generation, Audit logs, Custom Path, Password Change.
+  // Verify saving panel settings (same path /) does NOT wipe unsaved Proxy & Accounts edits.
+  await click('代理与账号')
+  await page.getByPlaceholder('site.example.com').fill('Unsaved.Example.ORG')
+  await click('添加账号')
+  await page.getByLabel('用户名').fill('draftuser')
   await click('面板设置')
   await page.getByText('口令登录成功').waitFor()
+  await click('保存面板路径')
+  await page.getByText('面板路径已更新为 /').waitFor()
+  await click('代理与账号')
+  assert.equal(await page.getByPlaceholder('site.example.com').inputValue(), 'Unsaved.Example.ORG')
+  assert.equal(await page.getByLabel('用户名').inputValue(), 'draftuser')
+
+  // Test 2FA QR generation and custom panel path navigation (confirm dialog for dirty edits).
+  await click('面板设置')
   await click('生成绑定二维码')
   await page.locator('svg[aria-label="2FA 二维码"]').waitFor()
   await click('取消')
 
-  // Test custom panel path switch and navigation.
-  await page.getByPlaceholder('/panel-abc/').fill('/panel-v12/')
+  page.once('dialog', d => d.accept())
+  await page.getByPlaceholder('/panel-abc/').fill('/panel-v13/')
   await click('保存面板路径')
-  await page.waitForURL('http://127.0.0.1:17891/panel-v12/')
+  await page.waitForURL('http://127.0.0.1:17891/panel-v13/')
   await page.locator('.hero').waitFor()
-  // Old root path must now return 404.
   const rootResp = await page.request.get('http://127.0.0.1:17891/')
   assert.equal(rootResp.status(), 404)
 

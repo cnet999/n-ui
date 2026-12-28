@@ -291,7 +291,7 @@ func TestAccess(t *testing.T) {
 		t.Fatal(e)
 	}
 	s := string(render(c, "site"))
-	if strings.Count(s, "basic_auth") != 1 || !strings.Contains(s, "basic_auth a") || !strings.Contains(s, "grace_period 10s") || !strings.Contains(s, "app.example.org:443") {
+	if strings.Count(s, "basic_auth") != 1 || !strings.Contains(s, "basic_auth a") || strings.Contains(s, "grace_period") || !strings.Contains(s, "app.example.org:443") {
 		t.Fatal(s)
 	}
 	c.Domain = "site.xn--fiqs8s"

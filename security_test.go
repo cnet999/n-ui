@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"golang.org/x/crypto/bcrypt"
 	"net/http"
 	"net/http/httptest"
@@ -13,72 +15,336 @@ import (
 	"time"
 )
 
-func TestQREncoder(t *testing.T) {
-	// Test short (V1-V2), medium (otpauth URI), and long (share URI with 128-char password).
-	cases := []struct {
+// Independent QR Code decoder for Byte-mode Level M (Versions 1-16) used to verify
+// that every generated matrix actually decodes back to the exact original payload
+// and has zero Reed-Solomon syndrome errors across all blocks.
+func decodeQRForTest(rows []string) (string, error) {
+	n := len(rows)
+	if n < 21 || (n-17)%4 != 0 {
+		return "", fmt.Errorf("invalid dimension %d", n)
+	}
+	ver := (n - 17) / 4
+	if ver < 1 || ver > len(qrSpecsM) {
+		return "", fmt.Errorf("unsupported version %d", ver)
+	}
+	spec := qrSpecsM[ver-1]
+	grid := make([][]bool, n)
+	for r := 0; r < n; r++ {
+		if len(rows[r]) != n {
+			return "", fmt.Errorf("ragged row %d", r)
+		}
+		grid[r] = make([]bool, n)
+		for c := 0; c < n; c++ {
+			grid[r][c] = rows[r][c] == '1'
+		}
+	}
+
+	// Verify all 3 finder patterns.
+	for _, org := range [][2]int{{0, 0}, {0, n - 7}, {n - 7, 0}} {
+		for dr := 0; dr < 7; dr++ {
+			for dc := 0; dc < 7; dc++ {
+				want := dr == 0 || dr == 6 || dc == 0 || dc == 6 || (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4)
+				if grid[org[0]+dr][org[1]+dc] != want {
+					return "", fmt.Errorf("finder mismatch at (%d,%d)", org[0]+dr, org[1]+dc)
+				}
+			}
+		}
+	}
+
+	// Verify ALL required alignment patterns (including those on timing lines for V >= 7).
+	for _, ar := range spec.align {
+		for _, ac := range spec.align {
+			if (ar <= 8 && ac <= 8) || (ar <= 8 && ac >= n-9) || (ar >= n-9 && ac <= 8) {
+				continue
+			}
+			for dr := -2; dr <= 2; dr++ {
+				for dc := -2; dc <= 2; dc++ {
+					want := dr == -2 || dr == 2 || dc == -2 || dc == 2 || (dr == 0 && dc == 0)
+					if grid[ar+dr][ac+dc] != want {
+						return "", fmt.Errorf("alignment pattern mismatch at center (%d,%d) delta (%d,%d)", ar, ac, dr, dc)
+					}
+				}
+			}
+		}
+	}
+
+	// Verify both copies of format info and recover mask.
+	c1 := [15][2]int{
+		{0, 8}, {1, 8}, {2, 8}, {3, 8}, {4, 8}, {5, 8}, {7, 8}, {8, 8},
+		{8, 7}, {8, 5}, {8, 4}, {8, 3}, {8, 2}, {8, 1}, {8, 0},
+	}
+	fmt1, fmt2 := 0, 0
+	for i, p := range c1 {
+		if grid[p[0]][p[1]] {
+			fmt1 |= 1 << i
+		}
+	}
+	for i := 0; i < 8; i++ {
+		if grid[8][n-1-i] {
+			fmt2 |= 1 << i
+		}
+	}
+	for i := 8; i < 15; i++ {
+		if grid[n-15+i][8] {
+			fmt2 |= 1 << i
+		}
+	}
+	if fmt1 != fmt2 {
+		return "", fmt.Errorf("format copies differ: 0x%x vs 0x%x", fmt1, fmt2)
+	}
+	unmaskedFmt := fmt1 ^ 0x5412
+	ecLevel := (unmaskedFmt >> 13) & 3
+	mask := (unmaskedFmt >> 10) & 7
+	if ecLevel != 0 {
+		return "", fmt.Errorf("expected ECC M (0), got %d", ecLevel)
+	}
+	if qrFormatBits(mask) != fmt1 {
+		return "", fmt.Errorf("format BCH check failed: 0x%x", fmt1)
+	}
+
+	// Verify version info for V >= 7.
+	if ver >= 7 {
+		wantV := qrVersionBits(ver)
+		v1, v2 := 0, 0
+		for i := 0; i < 18; i++ {
+			a, b := n-11+i%3, i/3
+			if grid[a][b] {
+				v1 |= 1 << i
+			}
+			if grid[b][a] {
+				v2 |= 1 << i
+			}
+		}
+		if v1 != wantV || v2 != wantV {
+			return "", fmt.Errorf("version info mismatch: v1=0x%x v2=0x%x want=0x%x", v1, v2, wantV)
+		}
+	}
+
+	// Reconstruct function-module mask.
+	fn := make([][]bool, n)
+	tmp := make([][]bool, n)
+	for i := range fn {
+		fn[i] = make([]bool, n)
+		tmp[i] = make([]bool, n)
+	}
+	qrDrawFinder(tmp, fn, 0, 0)
+	qrDrawFinder(tmp, fn, 0, n-7)
+	qrDrawFinder(tmp, fn, n-7, 0)
+	for _, ar := range spec.align {
+		for _, ac := range spec.align {
+			if (ar <= 8 && ac <= 8) || (ar <= 8 && ac >= n-9) || (ar >= n-9 && ac <= 8) {
+				continue
+			}
+			qrDrawAlign(tmp, fn, ar, ac)
+		}
+	}
+	for i := 8; i < n-8; i++ {
+		fn[6][i] = true
+		fn[i][6] = true
+	}
+	qrApplyFormat(tmp, fn, mask)
+	qrApplyVersion(tmp, fn, ver)
+
+	// Read zigzag bitstream and unmask.
+	totalCW := spec.dataTotal() + (spec.g1Count+spec.g2Count)*spec.ecPer
+	cw := make([]byte, totalCW)
+	bitIdx := 0
+	up := true
+	for col := n - 1; col >= 1; col -= 2 {
+		if col == 6 {
+			col = 5
+		}
+		for step := 0; step < n; step++ {
+			r := step
+			if up {
+				r = n - 1 - step
+			}
+			for dc := 0; dc < 2; dc++ {
+				c := col - dc
+				if fn[r][c] {
+					continue
+				}
+				if bitIdx < totalCW*8 {
+					bit := grid[r][c]
+					if qrMaskBit(mask, r, c) {
+						bit = !bit
+					}
+					if bit {
+						cw[bitIdx/8] |= 1 << (7 - bitIdx%8)
+					}
+					bitIdx++
+				}
+			}
+		}
+		up = !up
+	}
+
+	// De-interleave blocks and verify Reed-Solomon parity on every block.
+	numBlocks := spec.g1Count + spec.g2Count
+	blocks := make([][]byte, numBlocks)
+	for i := 0; i < spec.g1Count; i++ {
+		blocks[i] = make([]byte, spec.g1Data)
+	}
+	for i := 0; i < spec.g2Count; i++ {
+		blocks[spec.g1Count+i] = make([]byte, spec.g2Data)
+	}
+	pos := 0
+	maxData := spec.g1Data
+	if spec.g2Count > 0 && spec.g2Data > maxData {
+		maxData = spec.g2Data
+	}
+	for col := 0; col < maxData; col++ {
+		for b := 0; b < numBlocks; b++ {
+			if col < len(blocks[b]) {
+				blocks[b][col] = cw[pos]
+				pos++
+			}
+		}
+	}
+	ecBlocks := make([][]byte, numBlocks)
+	for b := range ecBlocks {
+		ecBlocks[b] = make([]byte, spec.ecPer)
+	}
+	for col := 0; col < spec.ecPer; col++ {
+		for b := 0; b < numBlocks; b++ {
+			ecBlocks[b][col] = cw[pos]
+			pos++
+		}
+	}
+	var dataStream []byte
+	for b := 0; b < numBlocks; b++ {
+		wantEC := qrRSRemainder(blocks[b], spec.ecPer)
+		if !bytes.Equal(wantEC, ecBlocks[b]) {
+			return "", fmt.Errorf("RS parity mismatch in block %d", b)
+		}
+		dataStream = append(dataStream, blocks[b]...)
+	}
+
+	readBits := func(offset, count int) int {
+		v := 0
+		for i := 0; i < count; i++ {
+			idx := offset + i
+			v <<= 1
+			if (dataStream[idx/8]>>(7-idx%8))&1 != 0 {
+				v |= 1
+			}
+		}
+		return v
+	}
+	mode := readBits(0, 4)
+	if mode != 4 {
+		return "", fmt.Errorf("unexpected mode %d", mode)
+	}
+	countBits := 8
+	if ver >= 10 {
+		countBits = 16
+	}
+	length := readBits(4, countBits)
+	out := make([]byte, length)
+	bitPos := 4 + countBits
+	for i := 0; i < length; i++ {
+		out[i] = byte(readBits(bitPos+i*8, 8))
+	}
+	return string(out), nil
+}
+
+func TestQREncoderDecodeAllVersions(t *testing.T) {
+	samples := []struct {
 		name    string
 		content string
-		minSize int
 	}{
-		{"short", "Hello World", 21},
-		{"totp", totpURI("admin.example.org", "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"), 37},
-		{"long-uri", "naive+quic://alice:" + strings.Repeat("a", 128) + "@sub.example.org:8443?padding=true#mobile", 49},
+		{"v1-short", "Hello World"},
+		{"v6-boundary-106", strings.Repeat("a", 106)},
+		{"v7-boundary-107", strings.Repeat("b", 107)},
+		{"v7-totp-122", totpURI("127.0.0.1:7891", "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP")},
+		{"v8-chinese-remark-132", "naive+https://alice:password1234567890@sub.example.org:443?padding=true#%E6%89%8B%E6%9C%BA%E5%AE%B6%E7%94%A8%E8%8A%82%E7%82%B9%E6%B5%8B%E8%AF%95"},
+		{"v9-180", strings.Repeat("c", 180)},
+		{"v10-210", strings.Repeat("d", 210)},
+		{"v11-250", strings.Repeat("e", 250)},
+		{"v12-285", strings.Repeat("f", 285)},
+		{"v13-330", strings.Repeat("g", 330)},
+		{"v14-360", strings.Repeat("h", 360)},
+		{"v15-64pwd-20zh", "naive+quic://alice:" + strings.Repeat("P", 64) + "@site.example.org:8443?padding=true#" + strings.Repeat("%E6%B5%8B", 20)},
+		{"v16-448", strings.Repeat("z", 448)},
 	}
-	for _, tc := range cases {
+	for _, tc := range samples {
 		t.Run(tc.name, func(t *testing.T) {
 			rows, err := encodeQR(tc.content)
 			if err != nil {
-				t.Fatal(err)
+				t.Fatalf("encodeQR failed: %v", err)
 			}
-			n := len(rows)
-			if n < tc.minSize || (n-17)%4 != 0 {
-				t.Fatalf("unexpected QR dimension %d", n)
+			decoded, err := decodeQRForTest(rows)
+			if err != nil {
+				t.Fatalf("decodeQRForTest failed (size=%d): %v", len(rows), err)
 			}
-			for r, row := range rows {
-				if len(row) != n {
-					t.Fatalf("row %d length %d != %d", r, len(row), n)
-				}
-			}
-			// Verify top-left finder pattern 7x7 border & 3x3 center, plus dark module (n-8, 8).
-			if rows[0][:7] != "1111111" || rows[1][:7] != "1000001" || rows[2][:7] != "1011101" || rows[6][:7] != "1111111" {
-				t.Fatalf("invalid top-left finder: %v", rows[:7])
-			}
-			if rows[n-8][8] != '1' {
-				t.Fatal("missing fixed dark module")
-			}
-			// Verify timing pattern alternates along row 6 and col 6.
-			for i := 8; i < n-8; i++ {
-				want := byte('0')
-				if i%2 == 0 {
-					want = '1'
-				}
-				if rows[6][i] != want || rows[i][6] != want {
-					t.Fatalf("timing mismatch at %d", i)
-				}
+			if decoded != tc.content {
+				t.Fatalf("decoded mismatch: got len %d, want len %d", len(decoded), len(tc.content))
 			}
 		})
 	}
 	if _, err := encodeQR(""); err == nil {
 		t.Fatal("empty content should fail")
 	}
-	// Verify Reed-Solomon against ISO/IEC 18004 Annex I example (16 data bytes, 10 EC bytes for V1-M).
-	isoData := []byte{0x10, 0x20, 0x0c, 0x56, 0x61, 0x80, 0xec, 0x11, 0xec, 0x11, 0xec, 0x11, 0xec, 0x11, 0xec, 0x11}
-	ec := qrRSRemainder(isoData, 10)
-	if len(ec) != 10 {
-		t.Fatalf("expected 10 EC bytes, got %d", len(ec))
+	if _, err := encodeQR(strings.Repeat("x", 500)); err == nil {
+		t.Fatal("oversized content should return graceful error")
 	}
-	// Verify format info bit value for mask 0, Level M (known ISO constant 0x5412).
-	if qrFormatBits(0) != 0x5412 {
-		t.Fatalf("qrFormatBits(0) = 0x%x, want 0x5412", qrFormatBits(0))
+	if qrFormatBits(0) != 0x5412 || qrVersionBits(7) != 0x07C94 {
+		t.Fatal("known ISO format/version constants mismatch")
 	}
-	// Verify version info bits for Version 7 (known ISO constant 0x07C94).
-	if qrVersionBits(7) != 0x07C94 {
-		t.Fatalf("qrVersionBits(7) = 0x%x, want 0x07C94", qrVersionBits(7))
+}
+
+func TestExportOversizedQRDoesNotBlockURIOrJSON(t *testing.T) {
+	fixture(t)
+	local = true
+	pw, _ := bcrypt.GenerateFromPassword([]byte("test-password"), bcrypt.MinCost)
+	set("admin", string(pw))
+
+	// Construct a valid config whose percent-encoded URI exceeds V16 QR capacity (~450 bytes):
+	// 250-char domain + 128-char password + 60-byte UTF-8 remark (180 encoded bytes) > 550 bytes.
+	longDomain := strings.Repeat("a", 50) + "." + strings.Repeat("b", 50) + "." + strings.Repeat("c", 50) + "." + strings.Repeat("d", 50) + ".example.org"
+	c, _ := current()
+	c.Domain = longDomain
+	c.Accounts = []Account{{
+		ID:       "long1",
+		Name:     strings.Repeat("u", 40),
+		Password: strings.Repeat("p", 128),
+		Remark:   strings.Repeat("中", 20),
+		Enabled:  true,
+	}}
+	b, _ := json.Marshal(c)
+	set("config", string(b))
+
+	h := routes()
+	lw := httptest.NewRecorder()
+	lreq := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/login", strings.NewReader(`{"Password":"test-password"}`))
+	lreq.Header.Set("X-Navie", "1")
+	h.ServeHTTP(lw, lreq)
+	cookie := lw.Result().Cookies()[0]
+
+	req := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/export?name="+strings.Repeat("u", 40)+"&proto=https", nil)
+	req.Header.Set("X-Navie", "1")
+	req.AddCookie(cookie)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != 200 {
+		t.Fatalf("export should succeed even when QR overflows: %d %s", w.Code, w.Body.String())
+	}
+	var out struct {
+		Listen  string   `json:"listen"`
+		Proxy   string   `json:"proxy"`
+		URI     string   `json:"uri"`
+		QR      []string `json:"qr"`
+		QRError string   `json:"qrError"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Listen == "" || out.Proxy == "" || out.URI == "" || out.QRError == "" || len(out.QR) != 0 {
+		t.Fatalf("unexpected export payload: %+v", out)
 	}
 }
 
 func TestTOTPRFC6238AndLoginFlow(t *testing.T) {
-	// RFC 6238 Appendix B test vector for SHA1 secret "12345678901234567890" (Base32: GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ).
 	secret := "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
 	code, err := totpCodeAt(secret, 59/30)
 	if err != nil || code != "287082" {
@@ -88,7 +354,6 @@ func TestTOTPRFC6238AndLoginFlow(t *testing.T) {
 	if err != nil || code2 != "081804" {
 		t.Fatalf("RFC 6238 step 1111111109 got %q (%v), want 081804", code2, err)
 	}
-	// Verify ±1 time step tolerance.
 	now := time.Unix(1700000100, 0)
 	prevCode, _ := totpCodeAt(secret, now.Unix()/30-1)
 	if !verifyTOTP(secret, prevCode, now) {
@@ -98,7 +363,6 @@ func TestTOTPRFC6238AndLoginFlow(t *testing.T) {
 		t.Fatal("accepted bogus code")
 	}
 
-	// End-to-end 2FA setup -> enable -> login requires TOTP -> login succeeds -> disable.
 	fixture(t)
 	local = true
 	pw, _ := bcrypt.GenerateFromPassword([]byte("admin-password-123"), bcrypt.MinCost)
@@ -128,10 +392,16 @@ func TestTOTPRFC6238AndLoginFlow(t *testing.T) {
 	}
 	var setupRes struct {
 		Secret string   `json:"secret"`
+		URI    string   `json:"uri"`
 		QR     []string `json:"qr"`
 	}
 	if err := json.Unmarshal(sw.Body.Bytes(), &setupRes); err != nil || setupRes.Secret == "" || len(setupRes.QR) < 21 {
 		t.Fatalf("bad totp setup response: %s", sw.Body.String())
+	}
+	// Independently decode the 2FA QR and verify it matches setupRes.URI verbatim.
+	decodedURI, err := decodeQRForTest(setupRes.QR)
+	if err != nil || decodedURI != setupRes.URI {
+		t.Fatalf("2FA QR failed decode check: %q (%v) want %q", decodedURI, err, setupRes.URI)
 	}
 
 	curCode, err := totpCodeAt(setupRes.Secret, time.Now().Unix()/30)
@@ -141,26 +411,20 @@ func TestTOTPRFC6238AndLoginFlow(t *testing.T) {
 	if ew := call("totp/enable", `{"Code":"`+curCode+`"}`, cookie); ew.Code != 200 {
 		t.Fatalf("totp/enable failed: %d %s", ew.Code, ew.Body.String())
 	}
-
-	// Login without code must prompt needTotp without setting cookie.
 	n1 := call("login", `{"Password":"admin-password-123"}`, nil)
 	if n1.Code != 200 || !strings.Contains(n1.Body.String(), `"needTotp":true`) || len(n1.Result().Cookies()) != 0 {
 		t.Fatalf("expected needTotp response without cookie, got %d %s", n1.Code, n1.Body.String())
 	}
-	// Login with wrong code fails.
 	if n2 := call("login", `{"Password":"admin-password-123","Code":"999999"}`, nil); n2.Code != 400 && curCode != "999999" {
 		t.Fatalf("expected wrong TOTP rejected, got %d", n2.Code)
 	}
-	// Login with valid code succeeds.
 	n3 := call("login", `{"Password":"admin-password-123","Code":"`+curCode+`"}`, nil)
 	if n3.Code != 200 || len(n3.Result().Cookies()) != 1 {
 		t.Fatalf("expected 2FA login success, got %d %s", n3.Code, n3.Body.String())
 	}
-	// Disable 2FA.
 	if dw := call("totp/disable", `{"Password":"admin-password-123","Code":"`+curCode+`"}`, n3.Result().Cookies()[0]); dw.Code != 200 {
 		t.Fatalf("totp/disable failed: %d %s", dw.Code, dw.Body.String())
 	}
-	// Audit log recorded the operations.
 	aw := call("audit", "{}", n3.Result().Cookies()[0])
 	if aw.Code != 200 || !strings.Contains(aw.Body.String(), `"action":"totp"`) {
 		t.Fatalf("audit log missing totp entries: %d %s", aw.Code, aw.Body.String())
@@ -185,25 +449,21 @@ func TestCustomPanelPathRouting(t *testing.T) {
 	}
 	h := routes()
 
-	// Root path must 404.
 	w1 := httptest.NewRecorder()
 	h.ServeHTTP(w1, httptest.NewRequest("GET", "http://127.0.0.1:7891/", nil))
 	if w1.Code != 404 {
 		t.Fatalf("expected 404 on root, got %d", w1.Code)
 	}
-	// Prefix without trailing slash redirects 302.
 	w2 := httptest.NewRecorder()
 	h.ServeHTTP(w2, httptest.NewRequest("GET", "http://127.0.0.1:7891/secret-panel", nil))
 	if w2.Code != 302 || w2.Header().Get("Location") != "/secret-panel/" {
 		t.Fatalf("expected 302 redirect, got %d %s", w2.Code, w2.Header().Get("Location"))
 	}
-	// Prefix serves embedded HTML.
 	w3 := httptest.NewRecorder()
 	h.ServeHTTP(w3, httptest.NewRequest("GET", "http://127.0.0.1:7891/secret-panel/", nil))
 	if w3.Code != 200 || !strings.Contains(w3.Body.String(), "assets/") {
 		t.Fatalf("expected 200 HTML under prefix, got %d", w3.Code)
 	}
-	// Login under prefix sets cookie scoped to /secret-panel/.
 	req := httptest.NewRequest("POST", "http://127.0.0.1:7891/secret-panel/api/login", strings.NewReader(`{"Password":"admin-password-123"}`))
 	req.Header.Set("X-Navie", "1")
 	w4 := httptest.NewRecorder()
@@ -213,57 +473,236 @@ func TestCustomPanelPathRouting(t *testing.T) {
 	}
 }
 
-func TestBackupAndRestore(t *testing.T) {
+func TestRestoreDraftIsolationAndPathAtomicity(t *testing.T) {
 	fixture(t)
 	local = true
 	origService, origRunning, origHealth, origFree, origUDP := service, running, health, portFree, udpPortFree
 	defer func() {
 		service, running, health, portFree, udpPortFree = origService, origRunning, origHealth, origFree, origUDP
 	}()
-	running = func() bool { return false }
+	_ = os.Mkdir("core", 0750)
+	_ = atomic("core/caddy", []byte("bin"), 0750)
+
+	// 1) Live template site is currently running on live.example.org.
+	liveCfg, _ := current()
+	liveCfg.Domain = "live.example.org"
+	liveCfg.Mode = "template"
+	liveCfg.Accounts = []Account{{ID: "l1", Name: "liveuser", Password: "live-password-1234", Enabled: true}}
+	siteID, err := publish(liveCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveCaddy := render(liveCfg, siteID)
+	_ = atomic(conf, liveCaddy, 0640)
+	rawLive, _ := json.Marshal(liveCfg)
+	set("config", string(rawLive))
+	_, _ = setPanelPath("/before/")
+
+	reloads := 0
+	running = func() bool { return true }
 	portFree = func(int) bool { return true }
 	udpPortFree = func(int) bool { return true }
-	service = func(string) error { return nil }
+	service = func(op string) error {
+		if op == "reload" {
+			reloads++
+		}
+		return nil
+	}
 	health = func(Config) error { return nil }
 
-	c, _ := current()
-	c.Domain = "backup.example.org"
-	c.Port = 8443
-	c.QUIC = false
-	c.Cert = "file"
-	c.Chain = "/var/lib/navie/certs/missing/fullchain.pem"
-	c.Key = "/var/lib/navie/certs/missing/key.pem"
-	c.Accounts = []Account{{ID: "a1", Name: "alice", Password: "password-123456", Remark: "phone", Enabled: true}}
-	rawCfg, _ := json.Marshal(c)
-	set("config", string(rawCfg))
-	_, _ = setPanelPath("/my-vault/")
-
-	bk, err := exportBackup()
-	if err != nil || bk.SHA256 == "" || bk.PanelPath != "/my-vault/" {
-		t.Fatalf("exportBackup failed: %+v %v", bk, err)
+	// 2) Import a ZIP backup for another domain whose ZIP bundle does not exist locally.
+	zipCfg := liveCfg
+	zipCfg.Domain = "zip.example.org"
+	zipCfg.Mode = "zip"
+	zipCfg.Bundle = strings.Repeat("a", 48)
+	zipCfg.Accounts = []Account{{ID: "z1", Name: "zipuser", Password: "zip-password-12345", Remark: "backup", Enabled: true}}
+	bk := BackupPayload{
+		Format:    "navie-backup",
+		Version:   "1.3.0",
+		Config:    zipCfg,
+		PanelPath: "/after-draft/",
+		SHA256:    backupDigest(zipCfg, "/after-draft/"),
 	}
-	// Tampered backup must be rejected.
-	tampered := bk
+	vb, _ := json.Marshal(bk)
+	res, err := restoreBackup(bytes.NewReader(vb))
+	if err != nil {
+		t.Fatalf("draft restore failed: %v", err)
+	}
+	if res["applied"] != false || res["draft"] != true {
+		t.Fatalf("expected draft result: %+v", res)
+	}
+
+	// Live config & Caddyfile MUST stay untouched across repeated expire() ticks!
+	for i := 0; i < 3; i++ {
+		if err := expire(); err != nil {
+			t.Fatalf("expire tick %d failed: %v", i, err)
+		}
+	}
+	gotLive, _ := current()
+	gotCaddy, _ := os.ReadFile(conf)
+	if gotLive.Domain != "live.example.org" || !bytes.Equal(gotCaddy, liveCaddy) || reloads != 0 {
+		t.Fatalf("live site mutated by draft! domain=%s reloads=%d", gotLive.Domain, reloads)
+	}
+	draft, _ := loadDraft()
+	if draft == nil || draft.Config.Domain != "zip.example.org" || len(draft.Notes) == 0 {
+		t.Fatalf("expected persisted draft: %+v", draft)
+	}
+
+	// 3) Failure during live apply must NOT mutate panel path!
+	_, _ = setPanelPath("/before/")
+	service = func(op string) error {
+		if op == "start-check" {
+			return errors.New("syntax check failed")
+		}
+		return nil
+	}
+	applyCfg := liveCfg
+	applyCfg.Domain = "fail.example.org"
+	applyCfg.Mode = "template"
+	bkFail := BackupPayload{
+		Format:    "navie-backup",
+		Version:   "1.3.0",
+		Config:    applyCfg,
+		PanelPath: "/after-fail/",
+		SHA256:    backupDigest(applyCfg, "/after-fail/"),
+	}
+	fb, _ := json.Marshal(bkFail)
+	if _, err := restoreBackup(bytes.NewReader(fb)); err == nil {
+		t.Fatal("expected restore failure when start-check fails")
+	}
+	if getPanelPath() != "/before/" {
+		t.Fatalf("panel path leaked to %q after failed restore", getPanelPath())
+	}
+	rawPathDB, _ := get("panel_path")
+	if rawPathDB != "/before/" {
+		t.Fatalf("panel_path in DB leaked to %q", rawPathDB)
+	}
+
+	// 4) Tampered backup rejected.
+	tampered := bkFail
 	tampered.PanelPath = "/evil/"
 	tb, _ := json.Marshal(tampered)
 	if _, err := restoreBackup(bytes.NewReader(tb)); err == nil || !strings.Contains(err.Error(), "SHA-256") {
 		t.Fatalf("expected tamper rejection, got %v", err)
 	}
 
-	// Restore on clean DB where local cert doesn't exist should save config + path with helpful note instead of failing.
+	// 5) Fresh unconfigured backup (empty Domain) can be exported and re-imported cleanly.
 	set("config", "")
-	_, _ = setPanelPath("")
-	vb, _ := json.Marshal(bk)
-	res, err := restoreBackup(bytes.NewReader(vb))
+	_, _ = setPanelPath("/fresh/")
+	freshBk, err := exportBackup()
 	if err != nil {
-		t.Fatalf("restoreBackup failed: %v", err)
+		t.Fatal(err)
 	}
-	if res["applied"] != false || getPanelPath() != "/my-vault/" {
-		t.Fatalf("unexpected restore result: %+v path=%q", res, getPanelPath())
+	freshBytes, _ := json.Marshal(freshBk)
+	if res, err := restoreBackup(bytes.NewReader(freshBytes)); err != nil || res["draft"] != true {
+		t.Fatalf("fresh empty-domain backup restore failed: %+v %v", res, err)
 	}
-	got, _ := current()
-	if got.Domain != "backup.example.org" || got.QUIC != false || len(got.Accounts) != 1 || got.Accounts[0].Remark != "phone" {
-		t.Fatalf("restored config mismatch: %+v", got)
+}
+
+func TestInstallBinaryRespectsRunningState(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		wasRunning     bool
+		healthFail     bool
+		wantRestartCnt int
+		wantErr        bool
+	}{
+		{"running-ok", true, false, 1, false},
+		{"running-rollback", true, true, 2, true},
+		{"stopped-ok", false, false, 0, false},
+		{"stopped-validate-fail", false, false, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture(t)
+			origService, origRunning, origHealth := service, running, health
+			defer func() { service, running, health = origService, origRunning, origHealth }()
+			_ = os.Mkdir("core", 0750)
+			_ = atomic("core/caddy", []byte("old-bin"), 0750)
+			_ = atomic(conf, []byte("existing-caddyfile"), 0640)
+			set("version", "v2.11.6-naive1")
+
+			restarts := 0
+			running = func() bool { return tc.wasRunning }
+			service = func(op string) error {
+				if op == "restart" {
+					restarts++
+				}
+				if tc.name == "stopped-validate-fail" && op == "validate" {
+					return errors.New("incompatible")
+				}
+				return nil
+			}
+			health = func(Config) error {
+				if tc.healthFail && restarts == 1 {
+					return errors.New("unhealthy")
+				}
+				return nil
+			}
+
+			err := installBinary("v2.11.7-naive2", []byte("new-bin"))
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err=%v wantErr=%v", err, tc.wantErr)
+			}
+			if restarts != tc.wantRestartCnt {
+				t.Fatalf("restart count=%d want=%d", restarts, tc.wantRestartCnt)
+			}
+			ver, _ := get("version")
+			if !tc.wantErr && ver != "v2.11.7-naive2" {
+				t.Fatalf("version not updated: %q", ver)
+			}
+			if tc.wantErr && ver != "v2.11.6-naive1" {
+				t.Fatalf("version should stay old on error: %q", ver)
+			}
+		})
+	}
+}
+
+func TestExpireOnlyReloadsOnActualAccountExpiry(t *testing.T) {
+	fixture(t)
+	origService, origRunning := service, running
+	defer func() { service, running = origService, origRunning }()
+	_ = os.Mkdir("core", 0750)
+
+	c, _ := current()
+	c.Domain = "legacy.example.org"
+	c.Accounts = []Account{{ID: "a1", Name: "alice", Password: "password-123456", Enabled: true}}
+	raw, _ := json.Marshal(c)
+	set("config", string(raw))
+
+	// Put a v1.0-style Caddyfile on disk (missing servers block).
+	siteID := strings.Repeat("f", 48)
+	legacyCaddy := fmt.Sprintf("{\n admin unix//run/navie-core/admin.sock\n}\n:443, legacy.example.org:443 {\n route {\n  forward_proxy {\n   basic_auth alice password-123456\n  }\n  root * /var/lib/navie/public/%s\n  file_server\n }\n}\n", siteID)
+	_ = atomic(conf, []byte(legacyCaddy), 0640)
+
+	var ops []string
+	running = func() bool { return true }
+	service = func(op string) error { ops = append(ops, op); return nil }
+
+	// No account expired -> must NOT rewrite or reload legacy Caddyfile.
+	if err := expire(); err != nil {
+		t.Fatal(err)
+	}
+	if len(ops) != 0 {
+		t.Fatalf("unexpected service calls on unchanged active accounts: %v", ops)
+	}
+	got, _ := os.ReadFile(conf)
+	if string(got) != legacyCaddy {
+		t.Fatal("legacy Caddyfile should not be rewritten when no account expired")
+	}
+
+	// Expire alice -> must run start-check then reload and remove basic_auth alice.
+	c.Accounts[0].Expires = time.Now().Add(-time.Minute).Format(time.RFC3339)
+	raw, _ = json.Marshal(c)
+	set("config", string(raw))
+	if err := expire(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(ops, ",") != "start-check,reload" {
+		t.Fatalf("expected start-check,reload on expiry, got %v", ops)
+	}
+	got, _ = os.ReadFile(conf)
+	if strings.Contains(string(got), "basic_auth alice") {
+		t.Fatalf("expired account still in Caddyfile: %s", string(got))
 	}
 }
 
@@ -292,8 +731,9 @@ func TestProcUDPListeningAndQUICRender(t *testing.T) {
 	}
 
 	c := Config{Domain: "quic.example.org", Port: 443, QUIC: true, Mode: "template", Site: "studio"}
-	if s := string(render(c, "abc")); !strings.Contains(s, "servers :443 {\n  protocols h1 h2 h3\n }") {
-		t.Fatalf("expected h1 h2 h3 in Caddyfile: %s", s)
+	s := string(render(c, "abc"))
+	if !strings.Contains(s, "servers :443 {\n  protocols h1 h2 h3\n }") || strings.Contains(s, "grace_period") {
+		t.Fatalf("unexpected QUIC Caddyfile: %s", s)
 	}
 	c.QUIC = false
 	if s := string(render(c, "abc")); !strings.Contains(s, "servers :443 {\n  protocols h1 h2\n }") {

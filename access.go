@@ -19,7 +19,7 @@ import (
 
 type panelAccess struct {
 	addr, host, proxy, cert, key string
-	httpIP                       bool
+	httpIP, trustProxy           bool
 }
 
 type certReloader struct {
@@ -91,6 +91,7 @@ func accessFromEnv() panelAccess {
 		addr: os.Getenv("NAVIE_ADDR"), host: os.Getenv("NAVIE_HOST"),
 		proxy: os.Getenv("NAVIE_PROXY_HOST"), cert: os.Getenv("NAVIE_TLS"),
 		key: os.Getenv("NAVIE_KEY"), httpIP: os.Getenv("NAVIE_HTTP_IP") == "1",
+		trustProxy: os.Getenv("NAVIE_TRUST_PROXY") == "1",
 	}
 	if a.addr == "" {
 		a.addr = "127.0.0.1:7891"
@@ -124,6 +125,9 @@ func (a panelAccess) environment() string {
 	}
 	if a.proxy != "" {
 		fmt.Fprintln(&b, "NAVIE_PROXY_HOST="+a.proxy)
+	}
+	if a.trustProxy {
+		fmt.Fprintln(&b, "NAVIE_TRUST_PROXY=1")
 	}
 	if a.httpIP {
 		fmt.Fprintln(&b, "NAVIE_HTTP_IP=1")
@@ -319,14 +323,24 @@ func parseAccess(args []string) (panelAccess, error) {
 	}
 	port := "7891"
 	switch {
-	case args[0] == "local" && len(args) <= 2:
-		if len(args) == 2 {
+	case args[0] == "local" && len(args) <= 3:
+		if len(args) >= 2 && args[1] != "trust" {
 			port = args[1]
 		}
+		if (len(args) == 2 && args[1] == "trust") || (len(args) == 3 && args[2] == "trust") {
+			a.trustProxy = true
+		} else if len(args) == 3 {
+			return a, errors.New("参数错误，请使用 sudo navie local [端口] [trust]")
+		}
 		a.addr = "127.0.0.1:" + port
-	case args[0] == "proxy" && (len(args) == 2 || len(args) == 3):
-		if len(args) == 3 {
+	case args[0] == "proxy" && len(args) >= 2 && len(args) <= 4:
+		if len(args) >= 3 && args[2] != "trust" {
 			port = args[2]
+		}
+		if (len(args) == 3 && args[2] == "trust") || (len(args) == 4 && args[3] == "trust") {
+			a.trustProxy = true
+		} else if len(args) == 4 {
+			return a, errors.New("参数错误，请使用 sudo navie proxy 域名[:端口] [本机端口] [trust]")
 		}
 		authority, e := proxyAuthority(args[1])
 		if e != nil {

@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-// Pure-Go ISO/IEC 18004 QR Code encoder (Byte mode, ECC Level M, Versions 1-12).
+// Pure-Go ISO/IEC 18004 QR Code encoder (Byte mode, ECC Level M, Versions 1-16).
 type qrVersionSpec struct {
 	version int
 	ecPer   int
@@ -29,6 +29,10 @@ var qrSpecsM = []qrVersionSpec{
 	{10, 26, 4, 43, 1, 44, []int{6, 28, 50}},
 	{11, 30, 1, 50, 4, 51, []int{6, 30, 54}},
 	{12, 22, 6, 36, 2, 37, []int{6, 32, 58}},
+	{13, 22, 8, 37, 1, 38, []int{6, 34, 62}},
+	{14, 24, 4, 40, 5, 41, []int{6, 26, 46, 66}},
+	{15, 24, 5, 41, 5, 42, []int{6, 26, 48, 70}},
+	{16, 28, 7, 45, 3, 46, []int{6, 26, 50, 74}},
 }
 
 func (s qrVersionSpec) size() int      { return 17 + 4*s.version }
@@ -101,7 +105,7 @@ func qrSelectSpec(n int) (qrVersionSpec, error) {
 			return s, nil
 		}
 	}
-	return qrVersionSpec{}, errors.New("二维码内容过长")
+	return qrVersionSpec{}, errors.New("二维码内容过长，请直接复制链接或下载 JSON")
 }
 
 func qrBuildCodewords(data []byte, s qrVersionSpec) []byte {
@@ -351,18 +355,24 @@ func encodeQR(content string) ([]string, error) {
 	qrDrawFinder(base, fn, 0, 0)
 	qrDrawFinder(base, fn, 0, n-7)
 	qrDrawFinder(base, fn, n-7, 0)
-	for i := 8; i < n-8; i++ {
-		fn[6][i] = true
-		base[6][i] = i%2 == 0
-		fn[i][6] = true
-		base[i][6] = i%2 == 0
-	}
+	// Draw alignment patterns before timing lines, skipping only the 3 finder regions.
+	// In QR versions >= 7, alignment patterns at (6, c) and (r, 6) intentionally sit on timing lines.
 	for _, r := range spec.align {
 		for _, c := range spec.align {
-			if fn[r][c] {
+			if (r <= 8 && c <= 8) || (r <= 8 && c >= n-9) || (r >= n-9 && c <= 8) {
 				continue
 			}
 			qrDrawAlign(base, fn, r, c)
+		}
+	}
+	for i := 8; i < n-8; i++ {
+		if !fn[6][i] {
+			fn[6][i] = true
+			base[6][i] = i%2 == 0
+		}
+		if !fn[i][6] {
+			fn[i][6] = true
+			base[i][6] = i%2 == 0
 		}
 	}
 	qrApplyFormat(base, fn, 0)

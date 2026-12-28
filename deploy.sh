@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# mypanel 1.2.0 — download the matching native release, then run its installer.
+# mypanel 1.3.0 — download the matching native release, then run its installer.
 set -euo pipefail
 
 deploy() (
-  local version=1.2.0 arch expected file dir
+  local version=1.3.0 arch expected file dir
   local -a elevate=()
   if [[ ! -r /etc/os-release || ! -d /run/systemd/system ]]; then
     echo '请使用已启动 systemd 的 Debian 或 Ubuntu 服务器。' >&2
@@ -16,8 +16,8 @@ deploy() (
   esac
   arch=$(dpkg --print-architecture)
   case "$arch" in
-    amd64) expected=47dcdaa167981634aac9a1edfb8607ac40013e315ff2d24c08d094292b55b710 ;;
-    arm64) expected=de736402e2dc85441abf24108077e15c12ab619ad121b43c8cb0dad59de60998 ;;
+    amd64) expected=b88a6211613d9f07f5d17d9349a85039bfe626591794cf6cfa4e75a863c39737 ;;
+    arm64) expected=d9f2830a4bfede4f6519db0c781b5932d410100acab40e6770b5d3f00667f250 ;;
     *) echo "暂不支持 $arch" >&2; exit 1 ;;
   esac
   if (( EUID != 0 )); then

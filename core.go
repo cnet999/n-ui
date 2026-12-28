@@ -345,6 +345,7 @@ func installBinary(tag string, bin []byte) error {
 	}
 	old := exists(live)
 	configured := exists(conf)
+	wasRunning := running()
 	if configured {
 		data, e := os.ReadFile(conf)
 		if e != nil {
@@ -366,7 +367,7 @@ func installBinary(tag string, bin []byte) error {
 		return e
 	}
 	var e error
-	if configured {
+	if configured && wasRunning {
 		var c Config
 		c, e = current()
 		if e == nil {
@@ -386,7 +387,7 @@ func installBinary(tag string, bin []byte) error {
 		return e
 	}
 	re := atomicCopy("core/backup", live, 0750)
-	if configured && re == nil {
+	if configured && wasRunning && re == nil {
 		re = atomicCopy("core/backup.conf", conf, 0640)
 		if re == nil {
 			re = service("restart")

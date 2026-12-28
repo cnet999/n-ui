@@ -160,6 +160,6 @@ case "${1:-help}" in
   *)
     echo 'sudo n-ui          交互式管理菜单'
     echo 'sudo navie access  交互设置面板入口'
-    echo 'navie version | status | path | reset | reset-2fa | reset-path | local [端口] | ip 网卡IP [端口] [访问IP] | proxy 域名[:外部端口] [本机端口] | public 端口 域名或IP 证书路径 私钥路径 | tools | update | logs | start | stop | restart | core-start | core-stop | core-restart'
+    echo 'navie version | status | path | reset | reset-2fa | reset-path | local [端口] [trust] | ip 网卡IP [端口] [访问IP] | proxy 域名[:外部端口] [本机端口] [trust] | public 端口 域名或IP 证书路径 私钥路径 | tools | update | logs | start | stop | restart | core-start | core-stop | core-restart'
     ;;
 esac

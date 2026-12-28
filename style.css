@@ -263,6 +263,19 @@ code {
   border: 1px solid #d7e6e2;
   background: white;
 }
+.qr-fallback {
+  width: 164px;
+  min-height: 96px;
+  padding: 12px;
+  display: grid;
+  place-items: center;
+  text-align: center;
+  font-size: 13px;
+  color: #64797d;
+  border-radius: 10px;
+  border: 1px dashed #b9d0ca;
+  background: white;
+}
 .share-info {
   flex: 1;
   min-width: 200px;

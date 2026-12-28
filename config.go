@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -166,7 +167,7 @@ func render(c Config, site string) []byte {
 		protos = "h1 h2 h3"
 	}
 	var b bytes.Buffer
-	fmt.Fprintf(&b, "{\n admin unix//run/navie-core/admin.sock\n auto_https disable_redirects\n acme_ca https://acme-v02.api.letsencrypt.org/directory\n grace_period 10s\n servers :%d {\n  protocols %s\n }\n}\n", c.Port, protos)
+	fmt.Fprintf(&b, "{\n admin unix//run/navie-core/admin.sock\n auto_https disable_redirects\n acme_ca https://acme-v02.api.letsencrypt.org/directory\n servers :%d {\n  protocols %s\n }\n}\n", c.Port, protos)
 	fmt.Fprintf(&b, ":%d, %s:%d {\n", c.Port, c.Domain, c.Port)
 	if c.Cert == "file" {
 		fmt.Fprintf(&b, " tls %s %s\n", c.Chain, c.Key)
@@ -510,6 +511,7 @@ func apply(c Config) (string, error) {
 		e = set("config", string(d))
 	}
 	if e == nil {
+		_ = clearDraft()
 		gcPublic(site, c.Bundle)
 		gcCerts(c)
 		return warn, nil
@@ -537,6 +539,28 @@ func apply(c Config) (string, error) {
 	return "", fmt.Errorf("%v；已恢复原配置", e)
 }
 
+func activeBasicAuth(c Config) []string {
+	var out []string
+	for _, a := range c.Accounts {
+		if active(a) {
+			out = append(out, "basic_auth "+a.Name+" "+a.Password)
+		}
+	}
+	return out
+}
+
+func extractBasicAuth(caddyfile []byte) []string {
+	var out []string
+	sc := bufio.NewScanner(bytes.NewReader(caddyfile))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if strings.HasPrefix(line, "basic_auth ") {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
 func expire() error {
 	if !exists(conf) || !running() {
 		return nil
@@ -548,6 +572,12 @@ func expire() error {
 	data, e := os.ReadFile(conf)
 	if e != nil {
 		return e
+	}
+	// Only reload when the set of active basic_auth credentials actually changed.
+	// This prevents version-upgrade Caddyfile formatting differences from triggering
+	// unrequested reloads when no account has expired.
+	if slices.Equal(extractBasicAuth(data), activeBasicAuth(c)) {
+		return nil
 	}
 	site := c.Bundle
 	if c.Mode == "template" {
@@ -561,6 +591,12 @@ func expire() error {
 	fresh := render(c, site)
 	if bytes.Equal(fresh, data) {
 		return nil
+	}
+	if e = atomic("core/candidate", fresh, 0640); e != nil {
+		return e
+	}
+	if e = service("start-check"); e != nil {
+		return e
 	}
 	if e = atomic(conf, fresh, 0640); e != nil {
 		return e

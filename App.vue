@@ -57,7 +57,8 @@ type ExportData = {
   listen: string;
   proxy: string;
   uri: string;
-  qr: string[];
+  qr: string[] | null;
+  qrError?: string;
   proto: "https" | "quic";
   quic: boolean;
 };
@@ -154,7 +155,8 @@ function stopPoll() {
 const dirty = computed(
   () =>
     state.value &&
-    JSON.stringify(c.value) !== JSON.stringify(state.value.config),
+    (!!state.value.draft ||
+      JSON.stringify(c.value) !== JSON.stringify(state.value.config)),
 );
 const active = (a: User) =>
   a.Enabled && (!a.Expires || Date.parse(a.Expires) > Date.now());
@@ -253,18 +255,35 @@ async function loadAudit() {
   } catch {}
 }
 
-async function load() {
+async function syncMeta() {
   state.value = await api("state");
-  c.value = structuredClone(JSON.parse(JSON.stringify(state.value.config)));
-  if (!Array.isArray(c.value.Accounts)) c.value.Accounts = [];
   panelPathInput.value = state.value.panelPath || "/";
   task.value = state.value.task || null;
   if (task.value?.running) {
     schedulePoll(task.value.id);
   }
+}
+
+async function load() {
+  await syncMeta();
+  const src = state.value.draft || state.value.config;
+  c.value = structuredClone(JSON.parse(JSON.stringify(src)));
+  if (!Array.isArray(c.value.Accounts)) c.value.Accounts = [];
   if (page.value === 5) {
     await loadAudit();
   }
+}
+
+function discardDraft() {
+  if (!confirm("确认放弃待应用草稿并恢复显示当前线上配置？")) return;
+  job(
+    "放弃草稿",
+    async () => {
+      await api("draft/discard");
+      await load();
+    },
+    "已放弃草稿，当前线上配置未受影响",
+  );
 }
 
 watch(page, (p) => {
@@ -331,6 +350,21 @@ function updatePassword() {
 }
 
 function savePanelPath() {
+  let target = panelPathInput.value.trim();
+  if (!target || target === "/") {
+    target = "/";
+  } else {
+    if (!target.startsWith("/")) target = "/" + target;
+    if (!target.endsWith("/")) target += "/";
+  }
+  if (
+    target !== location.pathname &&
+    dirty.value &&
+    !state.value?.draft &&
+    !confirm("切换面板路径将刷新页面，未保存的代理配置修改将会丢失，是否继续？")
+  ) {
+    return;
+  }
   job("更新面板路径", async () => {
     const res = await api("settings/path", { Path: panelPathInput.value });
     const next = res.panelPath || "/";
@@ -338,7 +372,8 @@ function savePanelPath() {
       location.assign(next);
       return "路径已更新，正在跳转到新地址…";
     }
-    await load();
+    await syncMeta();
+    await loadAudit();
     return "面板路径已更新为 " + next;
   });
 }
@@ -357,7 +392,7 @@ function confirmEnableTOTP() {
       await api("totp/enable", { Code: totpEnableCode.value.trim() });
       totpSetup.value = null;
       totpEnableCode.value = "";
-      await load();
+      await syncMeta();
       await loadAudit();
     },
     "两步验证已开启，下次登录需输入 6 位动态码",
@@ -374,7 +409,7 @@ function disableTOTP() {
       });
       totpDisablePwd.value = "";
       totpDisableCode.value = "";
-      await load();
+      await syncMeta();
       await loadAudit();
     },
     "两步验证已关闭",
@@ -402,7 +437,10 @@ function downloadBackup() {
 
 function restoreFromBackup() {
   if (!backupFile.value) return;
-  if (!confirm("恢复将覆盖当前代理配置与面板路径，是否继续？")) return;
+  const msg = dirty.value
+    ? "当前有未保存的代理配置修改，恢复备份将覆盖编辑器内容，是否继续？"
+    : "恢复将导入备份配置（缺失本地文件时仅保存为草稿，不影响线上运行），是否继续？";
+  if (!confirm(msg)) return;
   job("恢复配置", async () => {
     const res = await api("restore", backupFile.value!);
     backupFile.value = undefined;
@@ -415,7 +453,7 @@ function restoreFromBackup() {
     await load();
     await loadAudit();
     if (Array.isArray(res.notes) && res.notes.length) {
-      return "已恢复配置：" + res.notes.join("；");
+      return (res.draft ? "已保存为草稿（线上未变更）：" : "已恢复配置：") + res.notes.join("；");
     }
     return res.applied ? "配置备份已恢复并生效" : "配置备份已恢复";
   });
@@ -698,6 +736,17 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
           </button>
         </div>
       </header>
+      <div v-if="state.draft" class="note pending" role="status">
+        <div class="line">
+          <div>
+            <strong>存在待补全的恢复草稿（当前线上配置未变更）</strong>
+            <div v-for="(n, idx) in state.draftNotes || []" :key="idx">
+              · {{ n }}
+            </div>
+          </div>
+          <button type="button" @click="discardDraft">放弃草稿</button>
+        </div>
+      </div>
       <div v-if="task?.running" class="note pending" role="status">
         后台任务（{{ task.op === "dns" ? "DNS 签发" : "核心安装" }}）：{{
           task.message || "执行中…"
@@ -839,8 +888,7 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
               <button @click="add"><Plus />添加账号</button>
             </div>
             <p>
-              未设置有效账号时仅提供网站。到期或停用后约 10
-              秒内断开旧连接。时间使用本地时区。
+              未设置有效账号时仅提供网站。到期或停用后拒绝新连接，已有连接自然结束（如需立即断开所有连接，可在核心管理重启核心）。时间使用本地时区。
             </p>
             <div
               v-for="(a, i) in c.Accounts as User[]"
@@ -930,6 +978,7 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                 </div>
                 <div class="share-body">
                   <svg
+                    v-if="exportBox.qr && exportBox.qr.length"
                     class="qr"
                     :viewBox="`0 0 ${exportBox.qr.length + 8} ${exportBox.qr.length + 8}`"
                     shape-rendering="crispEdges"
@@ -952,6 +1001,9 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                       fill="#102e30"
                     />
                   </svg>
+                  <div v-else class="qr-fallback">
+                    {{ exportBox.qrError || "内容过长，未生成二维码" }}
+                  </div>
                   <div class="share-info">
                     <label
                       >客户端分享链接（{{ exportBox.proto.toUpperCase() }}）

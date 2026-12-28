@@ -231,11 +231,32 @@ func main() {
 func readInput() []byte { b, e := io.ReadAll(io.LimitReader(os.Stdin, 1024)); must(e); return b }
 
 func clientKey(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	peer, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		peer = r.RemoteAddr
 	}
-	return host
+	peer = strings.Trim(peer, "[]")
+	// Only honor proxy-forwarded client IP headers when the panel listens on loopback,
+	// the peer socket is loopback, and NAVIE_TRUST_PROXY=1 is explicitly enabled.
+	if local && os.Getenv("NAVIE_TRUST_PROXY") == "1" {
+		if ip := net.ParseIP(peer); ip != nil && ip.IsLoopback() {
+			if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+				parts := strings.Split(xff, ",")
+				for i := len(parts) - 1; i >= 0; i-- {
+					cand := strings.TrimSpace(parts[i])
+					if addr, err := netip.ParseAddr(cand); err == nil && !addr.IsLoopback() {
+						return addr.String()
+					}
+				}
+			}
+			if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+				if addr, err := netip.ParseAddr(xri); err == nil {
+					return addr.String()
+				}
+			}
+		}
+	}
+	return peer
 }
 
 func setSessionCookie(w http.ResponseWriter, r *http.Request, id string) {
@@ -570,9 +591,9 @@ func routes() http.Handler {
 			case "logout":
 				recordAudit(clientKey(r), "logout", true, "退出登录")
 			case "state", "task", "releases", "export", "password", "dns", "install",
-				"audit", "backup", "settings/path", "totp/setup", "totp/enable", "totp/disable":
+				"audit", "backup", "settings/path", "totp/setup", "totp/enable", "totp/disable", "draft/discard":
 				result, err = action(op, sid, w, r)
-				if op == "password" || op == "settings/path" || op == "totp/enable" || op == "totp/disable" || op == "backup" {
+				if op == "password" || op == "settings/path" || op == "totp/enable" || op == "totp/disable" || op == "backup" || op == "draft/discard" {
 					setLast(op, err)
 				}
 			default:
@@ -618,8 +639,21 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 			return nil, err
 		}
 		totpSt, _ := loadTOTP()
+		var draftCfg any
+		var draftNotes []string
+		if d, derr := loadDraft(); derr == nil && d != nil {
+			dc := d.Config
+			dc.Accounts = append([]Account(nil), dc.Accounts...)
+			for i := range dc.Accounts {
+				dc.Accounts[i].Password = ""
+			}
+			draftCfg = dc
+			draftNotes = d.Notes
+		}
 		return map[string]any{
 			"config":       c,
+			"draft":        draftCfg,
+			"draftNotes":   draftNotes,
 			"revision":     rev,
 			"platform":     runtime.GOOS + " / " + runtime.GOARCH,
 			"panelVersion": strings.TrimSpace(panelVersion),
@@ -637,6 +671,12 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 			"totpEnabled":  totpSt.Enabled,
 			"task":         getTask(),
 		}, nil
+	case "draft/discard":
+		if err := clearDraft(); err != nil {
+			return nil, err
+		}
+		recordAudit(ip, "restore", true, "放弃待应用草稿")
+		return "ok", nil
 	case "task":
 		return getTask(), nil
 	case "password":
@@ -741,6 +781,16 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 			}
 			oldByName[old.Name] = old.Password
 		}
+		if d, derr := loadDraft(); derr == nil && d != nil {
+			for _, da := range d.Config.Accounts {
+				if da.ID != "" && da.Password != "" {
+					oldByID[da.ID] = da.Password
+				}
+				if da.Password != "" {
+					oldByName[da.Name] = da.Password
+				}
+			}
+		}
 		for i, a := range p.Config.Accounts {
 			if a.Password == "" {
 				if a.ID != "" && oldByID[a.ID] != "" {
@@ -784,18 +834,19 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 					label = a.Name
 				}
 				uri := fmt.Sprintf("naive+%s://%s:%s@%s:%d?padding=true#%s", proto, a.Name, a.Password, c.Domain, c.Port, url.PathEscape(label))
-				qr, err := encodeQR(uri)
-				if err != nil {
-					return nil, err
-				}
-				return map[string]any{
+				qr, qrErr := encodeQR(uri)
+				res := map[string]any{
 					"listen": "socks://127.0.0.1:1080",
 					"proxy":  proxyURL,
 					"uri":    uri,
 					"qr":     qr,
 					"proto":  proto,
 					"quic":   c.QUIC,
-				}, nil
+				}
+				if qrErr != nil {
+					res["qrError"] = qrErr.Error()
+				}
+				return res, nil
 			}
 		}
 		return nil, errors.New("账号不存在或已停用")

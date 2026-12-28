@@ -30,6 +30,11 @@ type AuditEntry struct {
 	Detail string `json:"detail"`
 }
 
+type DraftState struct {
+	Config Config   `json:"config"`
+	Notes  []string `json:"notes,omitempty"`
+}
+
 type BackupPayload struct {
 	Format     string `json:"format"`
 	Version    string `json:"version"`
@@ -105,6 +110,40 @@ func setPanelPath(raw string) (string, error) {
 	cachedPath = norm
 	pathMu.Unlock()
 	return norm, nil
+}
+
+func loadDraft() (*DraftState, error) {
+	raw, err := get("draft")
+	if err != nil || raw == "" {
+		return nil, err
+	}
+	var d DraftState
+	if err := json.Unmarshal([]byte(raw), &d); err != nil {
+		return nil, err
+	}
+	if d.Config.Accounts == nil {
+		d.Config.Accounts = []Account{}
+	}
+	return &d, nil
+}
+
+func saveDraft(d *DraftState) error {
+	if d == nil {
+		return clearDraft()
+	}
+	b, err := json.Marshal(d)
+	if err != nil {
+		return err
+	}
+	return set("draft", string(b))
+}
+
+func clearDraft() error {
+	if db == nil {
+		return nil
+	}
+	_, err := db.Exec("DELETE FROM kv WHERE k='draft'")
+	return err
 }
 
 func generateTOTPSecret() string {
@@ -272,6 +311,55 @@ func exportBackup() (BackupPayload, error) {
 	}, nil
 }
 
+func validateDraftFields(c Config) error {
+	if c.Port < 1 || c.Port > 65535 || c.Port == 80 {
+		return errors.New("备份中的 HTTPS 端口无效")
+	}
+	if c.Domain != "" && !domain(c.Domain) {
+		return errors.New("备份中的域名无效")
+	}
+	if c.Cert != "auto" && c.Cert != "file" {
+		return errors.New("备份中的证书类型无效")
+	}
+	if c.Cert == "auto" && c.Port != 443 {
+		return errors.New("独立端口请选择 DNS 或已有证书")
+	}
+	switch c.Mode {
+	case "template":
+		if !match("studio|journal", c.Site) || len(c.Title) > 200 || len(c.Description) > 5000 {
+			return errors.New("备份中的模板内容无效")
+		}
+	case "zip":
+		if c.Bundle != "" && !match("[a-f0-9]{48}", c.Bundle) {
+			return errors.New("备份中的静态站点标识无效")
+		}
+	case "reverse":
+		if c.Upstream != "" {
+			if e := validateUpstream(c.Upstream, c.Domain, c.Port); e != nil {
+				return e
+			}
+		}
+	default:
+		return errors.New("备份中的网站模式无效")
+	}
+	seen := map[string]bool{}
+	for _, a := range c.Accounts {
+		if seen[a.Name] || !match("[a-zA-Z0-9_.-]{1,64}", a.Name) || !match("[a-zA-Z0-9_.~-]{12,128}", a.Password) {
+			return errors.New("备份中的代理账号格式无效")
+		}
+		if len(a.Remark) > 64 || strings.ContainsAny(a.Remark, "\r\n\x00") {
+			return errors.New("备份中的账号备注无效")
+		}
+		seen[a.Name] = true
+		if a.Expires != "" {
+			if _, e := time.Parse(time.RFC3339, a.Expires); e != nil {
+				return errors.New("备份中的到期时间无效")
+			}
+		}
+	}
+	return nil
+}
+
 func restoreBackup(r io.Reader) (map[string]any, error) {
 	var in BackupPayload
 	if err := json.NewDecoder(io.LimitReader(r, 2<<20)).Decode(&in); err != nil {
@@ -298,7 +386,15 @@ func restoreBackup(r io.Reader) (map[string]any, error) {
 	}
 
 	var notes []string
-	canApply := exists("core/caddy")
+	canApply := true
+	if in.Config.Domain == "" {
+		notes = append(notes, "备份中尚未填写服务域名，已保存为草稿；请补填域名后再点「保存并应用」")
+		canApply = false
+	}
+	if !exists("core/caddy") {
+		notes = append(notes, "本机尚未安装代理核心，已保存为草稿；安装核心后再点「保存并应用」")
+		canApply = false
+	}
 	if in.Config.Cert == "file" && (!exists(in.Config.Chain) || !exists(in.Config.Key)) {
 		notes = append(notes, "备份中的本地证书文件在本机不存在，请补传或重新签发证书后再点「保存并应用」")
 		canApply = false
@@ -308,43 +404,35 @@ func restoreBackup(r io.Reader) (map[string]any, error) {
 		canApply = false
 	}
 
-	// Validate everything except missing local cert/zip files when migrating hosts.
 	if canApply {
 		if err := validate(in.Config); err != nil {
 			return nil, fmt.Errorf("备份配置校验失败：%w", err)
 		}
-	} else {
-		if !domain(in.Config.Domain) || in.Config.Port < 1 || in.Config.Port > 65535 || in.Config.Port == 80 {
-			return nil, errors.New("备份中的域名或端口无效")
-		}
-		seen := map[string]bool{}
-		for _, a := range in.Config.Accounts {
-			if seen[a.Name] || !match("[a-zA-Z0-9_.-]{1,64}", a.Name) || !match("[a-zA-Z0-9_.~-]{12,128}", a.Password) {
-				return nil, errors.New("备份中的代理账号格式无效")
-			}
-			seen[a.Name] = true
-		}
-	}
-
-	if _, err := setPanelPath(normPath); err != nil {
-		return nil, err
-	}
-	if canApply {
+		// Apply live config FIRST. Only switch panel path after apply succeeds so
+		// failures never orphan the browser on an unreachable path.
 		warn, err := apply(in.Config)
 		if err != nil {
+			return nil, err
+		}
+		if _, err := setPanelPath(normPath); err != nil {
 			return nil, err
 		}
 		if warn != "" {
 			notes = append(notes, warn)
 		}
-		return map[string]any{"applied": true, "panelPath": normPath, "notes": notes}, nil
+		return map[string]any{"applied": true, "draft": false, "panelPath": normPath, "notes": notes}, nil
 	}
-	b, _ := json.Marshal(in.Config)
-	if err := set("config", string(b)); err != nil {
+
+	if err := validateDraftFields(in.Config); err != nil {
 		return nil, err
 	}
-	if !exists("core/caddy") {
-		notes = append(notes, "尚未安装代理核心，已仅恢复配置到面板数据库")
+	// Never overwrite live kv["config"] with an incomplete backup; save to kv["draft"]
+	// so scheduler/expire() keeps the live Caddyfile and service completely untouched.
+	if err := saveDraft(&DraftState{Config: in.Config, Notes: notes}); err != nil {
+		return nil, err
 	}
-	return map[string]any{"applied": false, "panelPath": normPath, "notes": notes}, nil
+	if _, err := setPanelPath(normPath); err != nil {
+		return nil, err
+	}
+	return map[string]any{"applied": false, "draft": true, "panelPath": normPath, "notes": notes}, nil
 }
