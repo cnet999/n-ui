@@ -17,7 +17,7 @@ npm = "npm.cmd" if os.name == "nt" else "npm"
 run(npm, "run", "build")
 run("go", "test", "./...")
 run("go", "vet", "./...")
-files = ["navie", "renew", "install.sh", "README.md", *sorted(p.name for p in root.glob("navie*.service")), "navie-renew.timer"]
+files = ["navie", "n-ui", "renew", "install.sh", "README.md", *sorted(p.name for p in root.glob("navie*.service")), "navie-renew.timer"]
 hashes = []
 for arch,machine in [("amd64",62),("arm64",183)]:
     exe = out / ("navie-linux-" + arch)
@@ -31,7 +31,7 @@ for arch,machine in [("amd64",62),("arm64",183)]:
     with tarfile.open(archive,"w:gz") as tar:
         for name,data in payload.items():
             entry=tarfile.TarInfo("navie/"+name)
-            entry.mode = 0o755 if name in ("navie","renew","install.sh",exe.name) else 0o644
+            entry.mode = 0o755 if name in ("navie","n-ui","renew","install.sh",exe.name) else 0o644
             entry.size=len(data)
             tar.addfile(entry,io.BytesIO(data))
     with tarfile.open(archive) as tar:

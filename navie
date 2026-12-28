@@ -19,15 +19,20 @@ read_access() {
   if [[ -z $host ]]; then
     host=$bind
   elif [[ $host == *:* ]]; then host="[$host]"; fi
+  panel_path=/
+  if [[ -s $home/panel.db ]]; then
+    panel_path=$(as_panel /usr/local/lib/navie/panel path 2>/dev/null || echo '/')
+    [[ -n $panel_path ]] || panel_path=/
+  fi
 }
 show_access() {
   read_access
   echo "面板监听 $bind:$port"
-  echo "访问地址 $scheme://$host:$port/"
+  echo "访问地址 $scheme://$host:$port$panel_path"
   if [[ $bind == 127.0.0.1 ]]; then
     echo "SSH 隧道：ssh -N -L $port:127.0.0.1:$port USER@SERVER"
     if [[ -n $proxy ]]; then
-      echo "HTTPS 反代入口 https://$proxy/，保留原始 Host"
+      echo "HTTPS 反代入口 https://$proxy$panel_path，保留原始 Host"
     else
       echo "同机 Lucky 请开启「使用目标地址 Host 请求头」，后端使用 http://127.0.0.1:$port"
     fi
@@ -42,11 +47,10 @@ check_access() {
     0.0.0.0) target=127.0.0.1 ;;
     '[::]') target='[::1]' ;;
   esac
-  # Probe our own listener with the configured Host. TLS identity and key
-  # were checked before writing the config. Do not rely on external DNS.
+  # Probe our own listener with the configured Host and custom path.
   for _ in {1..10}; do
     if systemctl is-active --quiet navie.service \
-      && curl -gkfSs --noproxy '*' --max-time 2 -H "Host: $host:$port" "$scheme://$target:$port/" 2> /dev/null | grep -q 'id="app"'; then
+      && curl -gkfSs --noproxy '*' --max-time 2 -H "Host: $host:$port" "$scheme://$target:$port$panel_path" 2> /dev/null | grep -q 'id="app"'; then
       return 0
     fi
     sleep 1
@@ -85,6 +89,7 @@ switch_access() {
 }
 case "${1:-help}" in
   version) /usr/local/lib/navie/panel version ;;
+  path) as_panel /usr/local/lib/navie/panel path ;;
   status)
     echo "面板版本 $(/usr/local/lib/navie/panel version)"
     show_access
@@ -96,6 +101,14 @@ case "${1:-help}" in
     printf '%s' "$pwd" | as_panel /usr/local/lib/navie/panel reset
     systemctl restart navie.service
     ;;
+  reset-2fa)
+    as_panel /usr/local/lib/navie/panel reset-2fa
+    ;;
+  reset-path)
+    as_panel /usr/local/lib/navie/panel reset-path
+    systemctl restart navie.service
+    show_access
+    ;;
   access)
     show_access
     switch_access
@@ -103,7 +116,7 @@ case "${1:-help}" in
   install-access)
     installing=1
     if [[ ! -t 0 ]]; then
-      echo '非交互安装，使用已有配置或默认本机入口。可稍后运行 sudo navie access。'
+      echo '非交互安装，使用已有配置或默认本机入口。可稍后运行 sudo n-ui。'
       systemctl restart navie.service
       show_access
     elif [[ ${2:-} == new ]]; then
@@ -124,10 +137,29 @@ case "${1:-help}" in
     fi
     systemctl restart navie.service
     ;;
+  update)
+    tag=$(curl -fsSL https://api.github.com/repos/cnet999/mypanel/releases/latest | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+    if [[ ! $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      echo '未能获取最新版本标签，请检查网络。' >&2
+      exit 1
+    fi
+    cur="v$(/usr/local/lib/navie/panel version)"
+    echo "当前版本：$cur，最新版本：$tag"
+    if [[ $cur == "$tag" ]]; then
+      echo '已是最新版本。'
+      exit 0
+    fi
+    curl -fsSL "https://raw.githubusercontent.com/cnet999/mypanel/$tag/deploy.sh" | bash
+    ;;
   logs) journalctl -u navie -u navie-core -u navie-renew -n 80 --no-pager ;;
   start | stop | restart) systemctl "$1" navie.service ;;
+  core-start) systemctl start navie-core.service ;;
+  core-stop) systemctl stop navie-core.service ;;
+  core-restart) systemctl restart navie-core.service ;;
+  menu) exec /usr/local/sbin/n-ui ;;
   *)
+    echo 'sudo n-ui          交互式管理菜单'
     echo 'sudo navie access  交互设置面板入口'
-    echo 'navie version | status | reset | local [端口] | ip 网卡IP [端口] [访问IP] | proxy 域名[:外部端口] [本机端口] | public 端口 域名或IP 证书路径 私钥路径 | tools | logs | start | stop | restart'
+    echo 'navie version | status | path | reset | reset-2fa | reset-path | local [端口] | ip 网卡IP [端口] [访问IP] | proxy 域名[:外部端口] [本机端口] | public 端口 域名或IP 证书路径 私钥路径 | tools | update | logs | start | stop | restart | core-start | core-stop | core-restart'
     ;;
 esac

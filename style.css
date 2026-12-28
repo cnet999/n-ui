@@ -241,6 +241,47 @@ code {
   border-radius: 5px;
   font-size: 13px;
 }
+.share-box {
+  margin-top: 14px;
+  padding: 16px;
+  border-radius: 12px;
+  background: #f6faf9;
+  border: 1px solid #d7e6e2;
+}
+.share-body {
+  display: flex;
+  gap: 18px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+.qr {
+  width: 164px;
+  height: 164px;
+  flex: none;
+  border-radius: 10px;
+  border: 1px solid #d7e6e2;
+  background: white;
+}
+.share-info {
+  flex: 1;
+  min-width: 200px;
+}
+.share-info label {
+  margin: 0 0 12px;
+}
+.ok-tag {
+  background: #d6f6e7 !important;
+  color: #0e5a49;
+}
+.bad-tag {
+  background: #ffedea !important;
+  color: #a43122;
+}
+.audit-row small {
+  letter-spacing: 0;
+  font-weight: normal;
+}
 .hero {
   background: linear-gradient(110deg, #144944, #17665b);
   color: white;

@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -53,12 +54,14 @@ type attemptBucket struct {
 type Account struct {
 	ID                      string `json:"ID,omitempty"`
 	Name, Password, Expires string
+	Remark                  string `json:"Remark,omitempty"`
 	Enabled                 bool
 }
 
 type Config struct {
 	Domain, Mode, Upstream, Site, Title, Description, Bundle, Cert, Chain, Key string
 	Port                                                                       int
+	QUIC                                                                       bool
 	Accounts                                                                   []Account
 }
 
@@ -87,7 +90,7 @@ func get(k string) (string, error) {
 func set(k, v string) error { _, e := db.Exec("INSERT OR REPLACE INTO kv VALUES(?,?)", k, v); return e }
 
 func current() (Config, error) {
-	c := Config{Port: 443, Mode: "template", Site: "studio", Title: "林间工作室", Description: "记录城市、自然与日常生活。", Cert: "auto", Accounts: []Account{}}
+	c := Config{Port: 443, QUIC: true, Mode: "template", Site: "studio", Title: "林间工作室", Description: "记录城市、自然与日常生活。", Cert: "auto", Accounts: []Account{}}
 	data, err := get("config")
 	if err != nil {
 		return c, err
@@ -149,7 +152,7 @@ func openDB() error {
 	for _, f := range []string{"panel.db", "panel.db-wal", "panel.db-shm"} {
 		_ = os.Chmod(f, 0600)
 	}
-	return nil
+	return loadPanelPath()
 }
 
 func main() {
@@ -174,15 +177,37 @@ func main() {
 	must(os.Chdir(dir))
 	must(openDB())
 	defer db.Close()
-	if len(os.Args) > 1 && os.Args[1] == "reset" {
-		p := strings.TrimSpace(string(readInput()))
-		if len(p) > 72 || len(p) < 12 {
-			log.Fatal("密码须为 12–72 字节")
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "reset":
+			p := strings.TrimSpace(string(readInput()))
+			if len(p) > 72 || len(p) < 12 {
+				log.Fatal("密码须为 12–72 字节")
+			}
+			hash, e := bcrypt.GenerateFromPassword([]byte(p), 12)
+			must(e)
+			must(set("admin", string(hash)))
+			recordAudit("local-cli", "password", true, "终端重置管理员口令")
+			return
+		case "path":
+			p := getPanelPath()
+			if p == "" {
+				p = "/"
+			}
+			fmt.Println(p)
+			return
+		case "reset-path":
+			_, err := setPanelPath("")
+			must(err)
+			recordAudit("local-cli", "path", true, "终端重置面板路径为 /")
+			fmt.Println("已重置面板路径为 /")
+			return
+		case "reset-2fa":
+			must(saveTOTP(totpState{Enabled: false}))
+			recordAudit("local-cli", "totp", true, "终端关闭两步验证")
+			fmt.Println("已关闭两步验证")
+			return
 		}
-		hash, e := bcrypt.GenerateFromPassword([]byte(p), 12)
-		must(e)
-		must(set("admin", string(hash)))
-		return
 	}
 	adminHash, err := get("admin")
 	must(err)
@@ -213,6 +238,17 @@ func clientKey(r *http.Request) string {
 	return host
 }
 
+func setSessionCookie(w http.ResponseWriter, r *http.Request, id string) {
+	cookiePath := getPanelPath()
+	if cookiePath == "" {
+		cookiePath = "/"
+	}
+	// TLS may terminate at a same-host reverse proxy. Origin can only
+	// strengthen the cookie flag, never authorize a request.
+	secure := r.TLS != nil || proxyHost(r.Host) || strings.HasPrefix(r.Header.Get("Origin"), "https://")
+	http.SetCookie(w, &http.Cookie{Name: "navie", Value: id, Path: cookiePath, Secure: secure, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+}
+
 func issueSession(w http.ResponseWriter, r *http.Request) string {
 	now := time.Now()
 	for k, t := range sessions {
@@ -235,14 +271,11 @@ func issueSession(w http.ResponseWriter, r *http.Request) string {
 	}
 	id := token()
 	sessions[id] = now.Add(8 * time.Hour)
-	// TLS may terminate at a same-host reverse proxy. Origin can only
-	// strengthen the cookie flag, never authorize a request.
-	secure := r.TLS != nil || proxyHost(r.Host) || strings.HasPrefix(r.Header.Get("Origin"), "https://")
-	http.SetCookie(w, &http.Cookie{Name: "navie", Value: id, Path: "/", Secure: secure, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+	setSessionCookie(w, r, id)
 	return id
 }
 
-func login(w http.ResponseWriter, r *http.Request) error {
+func login(w http.ResponseWriter, r *http.Request) (any, error) {
 	key := clientKey(r)
 	now := time.Now()
 	auth.Lock()
@@ -256,36 +289,63 @@ func login(w http.ResponseWriter, r *http.Request) error {
 	bucket := attempts[key]
 	if bucket != nil && now.Sub(bucket.window) <= time.Minute && bucket.count >= 8 {
 		auth.Unlock()
-		return errors.New("登录尝试过多，请稍后重试")
+		recordAudit(key, "login", false, "尝试次数过多触发限流")
+		return nil, errors.New("登录尝试过多，请稍后重试")
 	}
 	auth.Unlock()
 
-	var in struct{ Password string }
+	var in struct{ Password, Code string }
 	decodeErr := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in)
 	adminHash, dbErr := get("admin")
 	if dbErr != nil {
-		return errors.New("读取管理员口令失败")
+		return nil, errors.New("读取管理员口令失败")
 	}
 	valid := decodeErr == nil && adminHash != "" && bcrypt.CompareHashAndPassword([]byte(adminHash), []byte(in.Password)) == nil
 
-	auth.Lock()
-	defer auth.Unlock()
-	now = time.Now()
-	if !valid {
+	recordFailure := func(reason string) error {
+		auth.Lock()
+		now := time.Now()
 		b := attempts[key]
 		if b == nil || now.Sub(b.window) > time.Minute {
 			b = &attemptBucket{window: now}
 			attempts[key] = b
 		}
 		b.count++
-		return errors.New("口令错误")
+		auth.Unlock()
+		recordAudit(key, "login", false, reason)
+		return errors.New(reason)
 	}
+
+	if !valid {
+		return nil, recordFailure("口令错误")
+	}
+	totpSt, err := loadTOTP()
+	if err != nil {
+		return nil, errors.New("读取两步验证状态失败")
+	}
+	if totpSt.Enabled {
+		if strings.TrimSpace(in.Code) == "" {
+			return map[string]any{"needTotp": true}, nil
+		}
+		if !verifyTOTP(totpSt.Secret, in.Code, time.Now()) {
+			return nil, recordFailure("两步验证码错误")
+		}
+	}
+
+	auth.Lock()
 	delete(attempts, key)
 	issueSession(w, r)
-	return nil
+	auth.Unlock()
+	if totpSt.Enabled {
+		recordAudit(key, "login", true, "口令 + 2FA 登录成功")
+	} else {
+		recordAudit(key, "login", true, "口令登录成功")
+	}
+	return "ok", nil
 }
 
 func changePassword(w http.ResponseWriter, r *http.Request) error {
+	ip := clientKey(r)
 	var in struct{ Current, Next string }
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in); err != nil {
 		return errors.New("参数格式无效")
@@ -298,6 +358,7 @@ func changePassword(w http.ResponseWriter, r *http.Request) error {
 		return errors.New("读取管理员口令失败")
 	}
 	if bcrypt.CompareHashAndPassword([]byte(adminHash), []byte(in.Current)) != nil {
+		recordAudit(ip, "password", false, "当前口令校验失败")
 		return errors.New("当前口令错误")
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(in.Next), 12)
@@ -311,6 +372,7 @@ func changePassword(w http.ResponseWriter, r *http.Request) error {
 	clear(sessions)
 	issueSession(w, r)
 	auth.Unlock()
+	recordAudit(ip, "password", true, "修改管理员口令并注销其他会话")
 	return nil
 }
 
@@ -431,7 +493,7 @@ func bodyLimit(op string) int64 {
 	switch op {
 	case "bundle", "install":
 		return 96 << 20
-	case "apply", "cert", "dns":
+	case "apply", "cert", "dns", "restore":
 		return 2 << 20
 	default:
 		return 64 << 10
@@ -457,6 +519,22 @@ func routes() http.Handler {
 			http.Error(w, "Host 未获允许。请检查面板访问地址或反向代理的 Host 设置。", http.StatusForbidden)
 			return
 		}
+		if prefix := getPanelPath(); prefix != "" {
+			trimmed := strings.TrimSuffix(prefix, "/")
+			if r.URL.Path == trimmed {
+				http.Redirect(w, r, prefix, http.StatusFound)
+				return
+			}
+			if !strings.HasPrefix(r.URL.Path, prefix) {
+				http.NotFound(w, r)
+				return
+			}
+			r2 := r.Clone(r.Context())
+			u := *r.URL
+			u.Path = "/" + strings.TrimPrefix(r.URL.Path, prefix)
+			r2.URL = &u
+			r = r2
+		}
 		if !strings.HasPrefix(r.URL.Path, "/api/") {
 			static.ServeHTTP(w, r)
 			return
@@ -471,13 +549,17 @@ func routes() http.Handler {
 		var result any = "ok"
 		var err error
 		if op == "login" {
-			err = login(w, r)
+			result, err = login(w, r)
 		} else {
 			c, e := r.Cookie("navie")
+			var sid string
 			auth.Lock()
 			ok := e == nil && time.Now().Before(sessions[c.Value])
-			if ok && op == "logout" {
-				delete(sessions, c.Value)
+			if ok {
+				sid = c.Value
+				if op == "logout" {
+					delete(sessions, c.Value)
+				}
 			}
 			auth.Unlock()
 			if !ok {
@@ -486,10 +568,11 @@ func routes() http.Handler {
 			}
 			switch op {
 			case "logout":
-				// done
-			case "state", "task", "releases", "export", "password", "dns", "install":
-				result, err = action(op, w, r)
-				if op == "password" {
+				recordAudit(clientKey(r), "logout", true, "退出登录")
+			case "state", "task", "releases", "export", "password", "dns", "install",
+				"audit", "backup", "settings/path", "totp/setup", "totp/enable", "totp/disable":
+				result, err = action(op, sid, w, r)
+				if op == "password" || op == "settings/path" || op == "totp/enable" || op == "totp/disable" || op == "backup" {
 					setLast(op, err)
 				}
 			default:
@@ -498,7 +581,7 @@ func routes() http.Handler {
 					return
 				}
 				defer lock.Unlock()
-				result, err = action(op, w, r)
+				result, err = action(op, sid, w, r)
 				setLast(op, err)
 			}
 		}
@@ -515,7 +598,8 @@ func routes() http.Handler {
 	})
 }
 
-func action(op string, w http.ResponseWriter, r *http.Request) (any, error) {
+func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error) {
+	ip := clientKey(r)
 	switch op {
 	case "state":
 		c, err := current()
@@ -533,6 +617,7 @@ func action(op string, w http.ResponseWriter, r *http.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		totpSt, _ := loadTOTP()
 		return map[string]any{
 			"config":       c,
 			"revision":     rev,
@@ -544,15 +629,88 @@ func action(op string, w http.ResponseWriter, r *http.Request) (any, error) {
 			"last":         getLast(),
 			"expiry":       expiry(c),
 			"ports":        ports(),
+			"udpPorts":     udpPorts(),
 			"renewal":      renewalLog(),
 			"local":        local,
 			"accessMode":   accessFromEnv().label(),
+			"panelPath":    getPanelPath(),
+			"totpEnabled":  totpSt.Enabled,
 			"task":         getTask(),
 		}, nil
 	case "task":
 		return getTask(), nil
 	case "password":
 		return "ok", changePassword(w, r)
+	case "settings/path":
+		var in struct{ Path string }
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in); err != nil {
+			return nil, errors.New("参数格式无效")
+		}
+		norm, err := setPanelPath(in.Path)
+		if err != nil {
+			return nil, err
+		}
+		setSessionCookie(w, r, sid)
+		display := norm
+		if display == "" {
+			display = "/"
+		}
+		recordAudit(ip, "path", true, "设置面板路径为 "+display)
+		return map[string]string{"panelPath": norm}, nil
+	case "totp/setup":
+		return setupTOTP(r.Host)
+	case "totp/enable":
+		var in struct{ Code string }
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in); err != nil {
+			return nil, errors.New("参数格式无效")
+		}
+		if err := enableTOTP(in.Code); err != nil {
+			recordAudit(ip, "totp", false, "启用两步验证失败")
+			return nil, err
+		}
+		recordAudit(ip, "totp", true, "已启用两步验证")
+		return "ok", nil
+	case "totp/disable":
+		var in struct{ Password, Code string }
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in); err != nil {
+			return nil, errors.New("参数格式无效")
+		}
+		adminHash, err := get("admin")
+		if err != nil || bcrypt.CompareHashAndPassword([]byte(adminHash), []byte(in.Password)) != nil {
+			recordAudit(ip, "totp", false, "关闭两步验证口令错误")
+			return nil, errors.New("当前口令错误")
+		}
+		totpSt, err := loadTOTP()
+		if err != nil || !totpSt.Enabled {
+			return nil, errors.New("尚未启用两步验证")
+		}
+		if !verifyTOTP(totpSt.Secret, in.Code, time.Now()) {
+			recordAudit(ip, "totp", false, "关闭两步验证动态码错误")
+			return nil, errors.New("6 位动态验证码不正确")
+		}
+		if err := saveTOTP(totpState{Enabled: false}); err != nil {
+			return nil, err
+		}
+		recordAudit(ip, "totp", true, "已关闭两步验证")
+		return "ok", nil
+	case "audit":
+		return getAuditLogs(), nil
+	case "backup":
+		payload, err := exportBackup()
+		if err != nil {
+			return nil, err
+		}
+		recordAudit(ip, "backup", true, "导出配置备份")
+		return payload, nil
+	case "restore":
+		res, err := restoreBackup(r.Body)
+		if err != nil {
+			recordAudit(ip, "restore", false, err.Error())
+			return nil, err
+		}
+		setSessionCookie(w, r, sid)
+		recordAudit(ip, "restore", true, "导入恢复配置备份")
+		return res, nil
 	case "apply":
 		var p struct {
 			Config   Config
@@ -608,9 +766,36 @@ func action(op string, w http.ResponseWriter, r *http.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		proto := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("proto")))
+		if proto == "" {
+			proto = "https"
+		}
+		if proto != "https" && proto != "quic" {
+			return nil, errors.New("不支持的协议类型")
+		}
+		if proto == "quic" && !c.QUIC {
+			return nil, errors.New("当前未开启 HTTP/3 (QUIC)，请先在代理入口启用并保存")
+		}
 		for _, a := range c.Accounts {
 			if a.Name == r.URL.Query().Get("name") && active(a) {
-				return map[string]string{"listen": "socks://127.0.0.1:1080", "proxy": fmt.Sprintf("https://%s:%s@%s:%d", a.Name, a.Password, c.Domain, c.Port)}, nil
+				proxyURL := fmt.Sprintf("%s://%s:%s@%s:%d", proto, a.Name, a.Password, c.Domain, c.Port)
+				label := a.Remark
+				if label == "" {
+					label = a.Name
+				}
+				uri := fmt.Sprintf("naive+%s://%s:%s@%s:%d?padding=true#%s", proto, a.Name, a.Password, c.Domain, c.Port, url.PathEscape(label))
+				qr, err := encodeQR(uri)
+				if err != nil {
+					return nil, err
+				}
+				return map[string]any{
+					"listen": "socks://127.0.0.1:1080",
+					"proxy":  proxyURL,
+					"uri":    uri,
+					"qr":     qr,
+					"proto":  proto,
+					"quic":   c.QUIC,
+				}, nil
 			}
 		}
 		return nil, errors.New("账号不存在或已停用")

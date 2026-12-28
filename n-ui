@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $EUID == 0 ]] || {
+  echo '请使用 sudo n-ui'
+  exit 1
+}
+navie_bin=/usr/local/sbin/navie
+if [[ ! -x $navie_bin ]]; then
+  navie_bin=$(dirname "$0")/navie
+fi
+if (( $# > 0 )); then
+  exec "$navie_bin" "$@"
+fi
+
+pause() {
+  printf '\n按回车返回菜单…'
+  read -r _ || true
+}
+
+manage_panel() {
+  echo '  1  启动面板'
+  echo '  2  停止面板'
+  echo '  3  重启面板'
+  echo '  0  返回'
+  read -rp '选择 > ' sub || return 0
+  case "$sub" in
+    1) "$navie_bin" start && echo '面板已启动' ;;
+    2) "$navie_bin" stop && echo '面板已停止' ;;
+    3) "$navie_bin" restart && echo '面板已重启' ;;
+  esac
+}
+
+manage_core() {
+  echo '  1  启动核心'
+  echo '  2  停止核心'
+  echo '  3  重启核心'
+  echo '  0  返回'
+  read -rp '选择 > ' sub || return 0
+  case "$sub" in
+    1) "$navie_bin" core-start && echo '核心已启动' ;;
+    2) "$navie_bin" core-stop && echo '核心已停止' ;;
+    3) "$navie_bin" core-restart && echo '核心已重启' ;;
+  esac
+}
+
+while true; do
+  echo
+  echo '========================================'
+  echo "  navie (n-ui) $("$navie_bin" version 2>/dev/null || echo '')"
+  echo '========================================'
+  "$navie_bin" status || true
+  echo '----------------------------------------'
+  echo '  1. 查看状态与完整访问地址'
+  echo '  2. 设置面板访问入口（本机 / 反代 / IP / HTTPS）'
+  echo '  3. 启动 / 停止 / 重启 面板服务'
+  echo '  4. 启动 / 停止 / 重启 代理核心'
+  echo '  5. 重置管理员口令'
+  echo '  6. 关闭两步验证（2FA 紧急解锁）'
+  echo '  7. 重置面板访问路径为 /（路径紧急恢复）'
+  echo '  8. 安装 / 更新工具链（acme.sh 与 Go）'
+  echo '  9. 查看服务日志'
+  echo ' 10. 检查并更新面板到最新版本'
+  echo '  0. 退出'
+  echo '----------------------------------------'
+  read -rp '请输入编号 [0-10] > ' choice || break
+  case "$choice" in
+    1) "$navie_bin" status; pause ;;
+    2) "$navie_bin" access || true; pause ;;
+    3) manage_panel || true; pause ;;
+    4) manage_core || true; pause ;;
+    5) "$navie_bin" reset || true; pause ;;
+    6)
+      read -rp '确认关闭两步验证？请输入 YES 确认 > ' ok || true
+      if [[ $ok == YES ]]; then "$navie_bin" reset-2fa; else echo '已取消'; fi
+      pause
+      ;;
+    7)
+      read -rp '确认将面板路径重置为 / ？请输入 YES 确认 > ' ok || true
+      if [[ $ok == YES ]]; then "$navie_bin" reset-path; else echo '已取消'; fi
+      pause
+      ;;
+    8) "$navie_bin" tools || true; pause ;;
+    9) "$navie_bin" logs || true; pause ;;
+    10) "$navie_bin" update || true; pause ;;
+    0) exit 0 ;;
+    *) echo '请输入 0–10 之间的编号' ;;
+  esac
+done

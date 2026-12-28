@@ -26,9 +26,9 @@ import (
 
 func TestApplyRollback(t *testing.T) {
 	fixture(t)
-	origService, origRunning, origHealth, origVerify, origFree := service, running, health, verify, portFree
+	origService, origRunning, origHealth, origVerify, origFree, origUDP := service, running, health, verify, portFree, udpPortFree
 	defer func() {
-		service, running, health, verify, portFree = origService, origRunning, origHealth, origVerify, origFree
+		service, running, health, verify, portFree, udpPortFree = origService, origRunning, origHealth, origVerify, origFree, origUDP
 	}()
 	if e := os.Mkdir("core", 0750); e != nil {
 		t.Fatal(e)
@@ -52,6 +52,7 @@ func TestApplyRollback(t *testing.T) {
 	var actions []string
 	running = func() bool { return true }
 	portFree = func(int) bool { return true }
+	udpPortFree = func(int) bool { return true }
 	service = func(s string) error { actions = append(actions, s); return nil }
 	health = func(Config) error { return errors.New("health failure") }
 	verifyCalls := 0
@@ -97,6 +98,12 @@ func fixture(t *testing.T) {
 	taskMu.Lock()
 	currentJob = nil
 	taskMu.Unlock()
+	pathMu.Lock()
+	cachedPath = ""
+	pathMu.Unlock()
+	pendingMu.Lock()
+	pendingTOTP.secret = ""
+	pendingMu.Unlock()
 	t.Cleanup(func() { db.Close() })
 }
 
@@ -138,6 +145,11 @@ func TestSessions(t *testing.T) {
 	call("login", `{"Password":"test-password"}`, 200)
 	call("state", "", 200)
 	call("export?name=a", "", 200)
+	call("export?name=a&proto=quic", "", 200)
+	c.QUIC = false
+	b2, _ := json.Marshal(c)
+	set("config", string(b2))
+	call("export?name=a&proto=quic", "", 400)
 	call("apply", "{}", 400)
 	call("logout", "", 200)
 	call("state", "", 401)
@@ -231,6 +243,7 @@ func TestAccountRenamePreservesPassword(t *testing.T) {
 	defer func() { service, running, health, portFree = origService, origRunning, origHealth, origFree }()
 	running = func() bool { return true }
 	portFree = func(int) bool { return true }
+	udpPortFree = func(int) bool { return true }
 	service = func(string) error { return nil }
 	health = func(Config) error { return nil }
 	_ = os.Mkdir("core", 0750)

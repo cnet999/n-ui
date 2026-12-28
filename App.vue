@@ -1,17 +1,19 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from "vue";
+import { ref, computed, watch, onMounted, onUnmounted } from "vue";
 import {
   LayoutDashboard,
   Globe2,
   Users,
   ShieldCheck,
   Cpu,
+  Settings,
   LogOut,
   RefreshCw,
   ArrowRight,
   Plus,
   Trash2,
   Download,
+  Upload,
   Shuffle,
   Check,
   Server,
@@ -24,12 +26,17 @@ import {
   Play,
   Square,
   Lock,
+  QrCode,
+  ShieldAlert,
+  History,
+  X,
 } from "lucide-vue-next";
 
 type User = {
   ID?: string;
   Name: string;
   Password: string;
+  Remark?: string;
   Enabled: boolean;
   Expires: string;
 };
@@ -45,14 +52,34 @@ type TaskStatus = {
   started?: string;
 };
 
-const tabs = ["概览", "代理与账号", "网站部署", "证书管理", "核心管理"];
-const icons = [LayoutDashboard, Users, Globe2, ShieldCheck, Cpu];
+type ExportData = {
+  accountName: string;
+  listen: string;
+  proxy: string;
+  uri: string;
+  qr: string[];
+  proto: "https" | "quic";
+  quic: boolean;
+};
+
+type AuditEntry = {
+  time: string;
+  ip: string;
+  action: string;
+  ok: boolean;
+  detail: string;
+};
+
+const tabs = ["概览", "代理与账号", "网站部署", "证书管理", "核心管理", "面板设置"];
+const icons = [LayoutDashboard, Users, Globe2, ShieldCheck, Cpu, Settings];
 const plainRemote =
   location.protocol === "http:" &&
   !["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
 
 const page = ref(0),
   password = ref(""),
+  totpCode = ref(""),
+  needTotp = ref(false),
   state = ref<any>(),
   c = ref<any>({}),
   busy = ref(""),
@@ -62,7 +89,17 @@ const page = ref(0),
 
 const currentPwd = ref(""),
   nextPwd = ref(""),
-  confirmPwd = ref("");
+  confirmPwd = ref(""),
+  panelPathInput = ref(""),
+  totpSetup = ref<{ secret: string; uri: string; qr: string[] } | null>(null),
+  totpEnableCode = ref(""),
+  totpDisablePwd = ref(""),
+  totpDisableCode = ref(""),
+  backupFile = ref<File>(),
+  backupInput = ref<HTMLInputElement>(),
+  audits = ref<AuditEntry[]>([]);
+
+const exportBox = ref<ExportData | null>(null);
 
 const provider = ref("cf"),
   extra = ref(""),
@@ -127,8 +164,19 @@ const days = computed(() => {
 });
 const file = (e: Event) => (e.target as HTMLInputElement).files?.[0];
 
+function qrRects(rows: string[]) {
+  const out: { x: number; y: number }[] = [];
+  for (let y = 0; y < rows.length; y++) {
+    const row = rows[y];
+    for (let x = 0; x < row.length; x++) {
+      if (row[x] === "1") out.push({ x: x + 4, y: y + 4 });
+    }
+  }
+  return out;
+}
+
 async function api(op: string, body: any = {}) {
-  const r = await fetch("/api/" + op, {
+  const r = await fetch("./api/" + op, {
     method: "POST",
     headers: { "X-Navie": "1" },
     body: body instanceof File ? body : JSON.stringify(body),
@@ -199,15 +247,29 @@ function schedulePoll(watchedId: string) {
   }, 1500);
 }
 
+async function loadAudit() {
+  try {
+    audits.value = (await api("audit")) || [];
+  } catch {}
+}
+
 async function load() {
   state.value = await api("state");
   c.value = structuredClone(JSON.parse(JSON.stringify(state.value.config)));
   if (!Array.isArray(c.value.Accounts)) c.value.Accounts = [];
+  panelPathInput.value = state.value.panelPath || "/";
   task.value = state.value.task || null;
   if (task.value?.running) {
     schedulePoll(task.value.id);
   }
+  if (page.value === 5) {
+    await loadAudit();
+  }
 }
+
+watch(page, (p) => {
+  if (p === 5 && state.value) loadAudit();
+});
 
 function refresh() {
   if (!dirty.value || confirm("放弃未应用的更改？")) job("刷新", load);
@@ -222,8 +284,17 @@ onUnmounted(stopPoll);
 
 function login() {
   job("登录", async () => {
-    await api("login", { Password: password.value });
+    const res = await api("login", {
+      Password: password.value,
+      Code: totpCode.value.trim(),
+    });
+    if (res && typeof res === "object" && res.needTotp) {
+      needTotp.value = true;
+      return "请输入验证器中的 6 位两步验证码";
+    }
     password.value = "";
+    totpCode.value = "";
+    needTotp.value = false;
     await load();
   });
 }
@@ -253,9 +324,101 @@ function updatePassword() {
       currentPwd.value = "";
       nextPwd.value = "";
       confirmPwd.value = "";
+      await loadAudit();
     },
     "管理员口令已更新，其他登录会话已注销",
   );
+}
+
+function savePanelPath() {
+  job("更新面板路径", async () => {
+    const res = await api("settings/path", { Path: panelPathInput.value });
+    const next = res.panelPath || "/";
+    if (location.pathname !== next) {
+      location.assign(next);
+      return "路径已更新，正在跳转到新地址…";
+    }
+    await load();
+    return "面板路径已更新为 " + next;
+  });
+}
+
+function startTOTPSetup() {
+  job("生成两步验证二维码", async () => {
+    totpSetup.value = await api("totp/setup");
+    totpEnableCode.value = "";
+  });
+}
+
+function confirmEnableTOTP() {
+  job(
+    "启用两步验证",
+    async () => {
+      await api("totp/enable", { Code: totpEnableCode.value.trim() });
+      totpSetup.value = null;
+      totpEnableCode.value = "";
+      await load();
+      await loadAudit();
+    },
+    "两步验证已开启，下次登录需输入 6 位动态码",
+  );
+}
+
+function disableTOTP() {
+  job(
+    "关闭两步验证",
+    async () => {
+      await api("totp/disable", {
+        Password: totpDisablePwd.value,
+        Code: totpDisableCode.value.trim(),
+      });
+      totpDisablePwd.value = "";
+      totpDisableCode.value = "";
+      await load();
+      await loadAudit();
+    },
+    "两步验证已关闭",
+  );
+}
+
+function downloadBackup() {
+  job(
+    "导出备份",
+    async () => {
+      const data = await api("backup");
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(
+        new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }),
+      );
+      const day = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+      link.download = `navie-backup-${day}.json`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+      await loadAudit();
+    },
+    "配置备份已下载（包含代理账号口令，不含面板管理员密码）",
+  );
+}
+
+function restoreFromBackup() {
+  if (!backupFile.value) return;
+  if (!confirm("恢复将覆盖当前代理配置与面板路径，是否继续？")) return;
+  job("恢复配置", async () => {
+    const res = await api("restore", backupFile.value!);
+    backupFile.value = undefined;
+    if (backupInput.value) backupInput.value.value = "";
+    const next = res.panelPath || "/";
+    if (location.pathname !== next) {
+      location.assign(next);
+      return "备份已恢复，正在跳转到面板路径 " + next;
+    }
+    await load();
+    await loadAudit();
+    if (Array.isArray(res.notes) && res.notes.length) {
+      return "已恢复配置：" + res.notes.join("；");
+    }
+    return res.applied ? "配置备份已恢复并生效" : "配置备份已恢复";
+  });
 }
 
 function apply() {
@@ -280,6 +443,7 @@ function apply() {
         Config: c.value,
         Revision: state.value.revision,
       });
+      exportBox.value = null;
       await load();
       if (res && typeof res === "object" && res.warning) {
         return res.warning;
@@ -300,6 +464,7 @@ function add() {
     ID: random().slice(0, 16),
     Name: "",
     Password: random(),
+    Remark: "",
     Enabled: true,
     Expires: "",
   };
@@ -319,21 +484,33 @@ async function copyText(text: string, label = "已复制") {
   }
 }
 
-function exportUser(a: User) {
-  job(
-    "导出",
-    async () => {
-      const data = await api("export?name=" + encodeURIComponent(a.Name));
-      const link = document.createElement("a");
-      link.href = URL.createObjectURL(
-        new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }),
-      );
-      link.download = a.Name + ".json";
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
-    },
-    "配置包含账号口令，请妥善保管",
+function openExport(a: User, proto: "https" | "quic" = "https") {
+  job("生成配置", async () => {
+    const data = await api(
+      "export?name=" +
+        encodeURIComponent(a.Name) +
+        "&proto=" +
+        encodeURIComponent(proto),
+    );
+    exportBox.value = { accountName: a.Name, ...data };
+  });
+}
+
+function downloadExportJSON() {
+  if (!exportBox.value) return;
+  const payload = {
+    listen: exportBox.value.listen,
+    proxy: exportBox.value.proxy,
+  };
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(
+    new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }),
   );
+  link.download = `${exportBox.value.accountName}-${exportBox.value.proto}.json`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  failed.value = false;
+  notice.value = "配置包含账号口令，请妥善保管";
 }
 
 function local(t: string) {
@@ -467,17 +644,28 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
           autocomplete="current-password"
           v-model="password"
           autofocus
-          required /></label
-      ><button class="primary" :disabled="!!busy">
+          required
+      /></label>
+      <label v-if="needTotp"
+        >两步验证码（6 位数字）<input
+          type="text"
+          inputmode="numeric"
+          autocomplete="one-time-code"
+          maxlength="6"
+          v-model="totpCode"
+          placeholder="000000"
+          required
+      /></label>
+      <button class="primary" :disabled="!!busy">
         {{ busy || "登录" }}<ArrowRight />
       </button>
-      <p class="bad">{{ notice }}</p>
+      <p :class="{ bad: failed }">{{ notice }}</p>
     </form>
   </div>
   <div class="shell" v-else>
     <aside>
       <div class="brand"><i>N</i> navie</div>
-      <small>本机管理</small>
+      <small>服务管理</small>
       <nav>
         <button
           v-for="(t, i) in tabs"
@@ -510,11 +698,7 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
           </button>
         </div>
       </header>
-      <div
-        v-if="task?.running"
-        class="note pending"
-        role="status"
-      >
+      <div v-if="task?.running" class="note pending" role="status">
         后台任务（{{ task.op === "dns" ? "DNS 签发" : "核心安装" }}）：{{
           task.message || "执行中…"
         }}
@@ -547,7 +731,7 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                 fill="none"
                 stroke="currentColor"
               /></svg
-            ><small>NAÏVEPROXY</small>
+            ><small>PROXY GATEWAY</small>
             <h2>
               {{
                 state.running
@@ -559,7 +743,12 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
             </h2>
             <p>
               {{
-                state.config.Domain || "安装核心后，设置域名、代理账号和网站。"
+                state.config.Domain
+                  ? state.config.Domain +
+                    ":" +
+                    state.config.Port +
+                    (state.config.QUIC ? " · HTTP/3 (QUIC)" : " · HTTP/2")
+                  : "安装核心后，设置域名、代理账号和网站。"
               }}
             </p>
             <button @click="page = state.version ? 1 : 4">
@@ -578,9 +767,10 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
             >
               <component :is="[Activity, Users, ShieldCheck][i]" />
               <p>{{ item[0] }}</p>
-              <strong :class="{ bad: i === 2 && !Number.isNaN(days) && days <= 30 }">{{
-                item[1]
-              }}</strong>
+              <strong
+                :class="{ bad: i === 2 && !Number.isNaN(days) && days <= 30 }"
+                >{{ item[1] }}</strong
+              >
             </div>
           </div>
           <section>
@@ -592,9 +782,23 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
               <span>核心版本</span>{{ state.version || "未安装" }}
             </div>
             <div class="line">
+              <span>面板路径</span><code>{{ state.panelPath || "/" }}</code>
+            </div>
+            <div class="line">
+              <span>两步验证</span>{{ state.totpEnabled ? "已开启" : "未开启" }}
+            </div>
+            <div class="line">
               <span>TCP 端口</span>
               <div class="row">
-                <b v-for="(ok, p) in state.ports" :key="String(p)"
+                <b v-for="(ok, p) in state.ports" :key="'tcp-' + p"
+                  >{{ p }} {{ ok ? "可用" : "已占用" }}</b
+                >
+              </div>
+            </div>
+            <div class="line">
+              <span>UDP 端口 (QUIC)</span>
+              <div class="row">
+                <b v-for="(ok, p) in state.udpPorts" :key="'udp-' + p"
                   >{{ p }} {{ ok ? "可用" : "已占用" }}</b
                 >
               </div>
@@ -602,39 +806,6 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
             <div class="line">
               <span>最近操作</span>{{ state.last || "暂无操作" }}
             </div>
-          </section>
-          <section>
-            <h3><Lock />修改管理员口令</h3>
-            <form @submit.prevent="updatePassword">
-              <div class="pair">
-                <label
-                  >当前口令<input
-                    type="password"
-                    autocomplete="current-password"
-                    v-model="currentPwd"
-                    required /></label
-                ><label
-                  >新口令 · 12–72 位<input
-                    type="password"
-                    autocomplete="new-password"
-                    v-model="nextPwd"
-                    required /></label
-                ><label
-                  >确认新口令<input
-                    type="password"
-                    autocomplete="new-password"
-                    v-model="confirmPwd"
-                    required /></label
-                ><div>
-                  <button
-                    type="submit"
-                    :disabled="!currentPwd || !nextPwd || !confirmPwd"
-                  >
-                    更新口令
-                  </button>
-                </div>
-              </div>
-            </form>
           </section>
         </template>
         <template v-if="page === 1">
@@ -653,6 +824,10 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                   v-model.number="c.Port"
               /></label>
             </div>
+            <label class="row"
+              ><input type="checkbox" v-model="c.QUIC" />启用 HTTP/3 (QUIC)
+              协议（需放行同端口 UDP，关闭后仅使用 HTTP/1.1 + HTTP/2）</label
+            >
             <p>
               保留原站可选 8443 和 DNS 验证。接管 443
               前，请先把原站迁至内部端口，再配置网站反向代理。
@@ -664,7 +839,8 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
               <button @click="add"><Plus />添加账号</button>
             </div>
             <p>
-              未设置有效账号时仅提供网站。到期或停用后约 10 秒内断开旧连接。时间使用本地时区。
+              未设置有效账号时仅提供网站。到期或停用后约 10
+              秒内断开旧连接。时间使用本地时区。
             </p>
             <div
               v-for="(a, i) in c.Accounts as User[]"
@@ -673,6 +849,10 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
             >
               <div class="pair">
                 <label>用户名<input v-model.trim="a.Name" /></label
+                ><label
+                  >备注（可选）<input
+                    v-model.trim="a.Remark"
+                    placeholder="如：手机 / 家用" /></label
                 ><label
                   >密码 · 至少 12 位
                   <div class="row">
@@ -711,19 +891,84 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                     :value="local(a.Expires)"
                     @change="a.Expires = time($event)"
                 /></label>
-                <div class="row">
-                  <label class="row"
-                    ><input type="checkbox" v-model="a.Enabled" />{{
-                      active(a) ? "有效" : a.Enabled ? "已到期" : "禁用"
-                    }}</label
-                  ><button
-                    :disabled="dirty || !active(a)"
-                    @click="exportUser(a)"
+              </div>
+              <div class="row">
+                <label class="row"
+                  ><input type="checkbox" v-model="a.Enabled" />{{
+                    active(a) ? "有效" : a.Enabled ? "已到期" : "禁用"
+                  }}</label
+                ><button
+                  :disabled="dirty || !active(a)"
+                  @click="openExport(a, 'https')"
+                >
+                  <QrCode />分享 / 导出</button
+                ><button title="删除" @click="c.Accounts.splice(i, 1)">
+                  <Trash2 />
+                </button>
+              </div>
+              <div
+                v-if="exportBox && exportBox.accountName === a.Name"
+                class="share-box"
+              >
+                <div class="line">
+                  <div class="row">
+                    <button
+                      :class="{ primary: exportBox.proto === 'https' }"
+                      @click="openExport(a, 'https')"
+                    >
+                      HTTPS (H2)
+                    </button>
+                    <button
+                      :class="{ primary: exportBox.proto === 'quic' }"
+                      :disabled="!state.config.QUIC"
+                      @click="openExport(a, 'quic')"
+                    >
+                      QUIC (H3)
+                    </button>
+                  </div>
+                  <button title="关闭" @click="exportBox = null"><X /></button>
+                </div>
+                <div class="share-body">
+                  <svg
+                    class="qr"
+                    :viewBox="`0 0 ${exportBox.qr.length + 8} ${exportBox.qr.length + 8}`"
+                    shape-rendering="crispEdges"
+                    aria-label="分享二维码"
                   >
-                    <Download />导出</button
-                  ><button title="删除" @click="c.Accounts.splice(i, 1)">
-                    <Trash2 />
-                  </button>
+                    <rect
+                      x="0"
+                      y="0"
+                      :width="exportBox.qr.length + 8"
+                      :height="exportBox.qr.length + 8"
+                      fill="#ffffff"
+                    />
+                    <rect
+                      v-for="(pt, idx) in qrRects(exportBox.qr)"
+                      :key="idx"
+                      :x="pt.x"
+                      :y="pt.y"
+                      width="1"
+                      height="1"
+                      fill="#102e30"
+                    />
+                  </svg>
+                  <div class="share-info">
+                    <label
+                      >客户端分享链接（{{ exportBox.proto.toUpperCase() }}）
+                      <input type="text" :value="exportBox.uri" readonly
+                    /></label>
+                    <div class="row">
+                      <button
+                        class="primary"
+                        @click="copyText(exportBox.uri, '已复制分享链接')"
+                      >
+                        <Copy />复制链接
+                      </button>
+                      <button @click="downloadExportJSON">
+                        <Download />下载 JSON
+                      </button>
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -928,6 +1173,199 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
             </button>
           </section></template
         >
+        <template v-if="page === 5">
+          <section>
+            <h3><Settings />自定义面板访问路径</h3>
+            <p>
+              设置后访问非该前缀路径将返回 404，可防止路径扫描。若遗忘路径，可在终端运行
+              <code>sudo n-ui</code> 选 7 重置为 <code>/</code>。
+            </p>
+            <div class="pair">
+              <label
+                >路径前缀（如 /panel-abc/，留空或 / 恢复根路径）<input
+                  v-model.trim="panelPathInput"
+                  placeholder="/panel-abc/"
+              /></label>
+              <div>
+                <button class="primary" @click="savePanelPath">
+                  保存面板路径
+                </button>
+              </div>
+            </div>
+          </section>
+          <section>
+            <h3><Lock />修改管理员口令</h3>
+            <form @submit.prevent="updatePassword">
+              <div class="pair">
+                <label
+                  >当前口令<input
+                    type="password"
+                    autocomplete="current-password"
+                    v-model="currentPwd"
+                    required /></label
+                ><label
+                  >新口令 · 12–72 位<input
+                    type="password"
+                    autocomplete="new-password"
+                    v-model="nextPwd"
+                    required /></label
+                ><label
+                  >确认新口令<input
+                    type="password"
+                    autocomplete="new-password"
+                    v-model="confirmPwd"
+                    required /></label
+                ><div>
+                  <button
+                    type="submit"
+                    :disabled="!currentPwd || !nextPwd || !confirmPwd"
+                  >
+                    更新口令
+                  </button>
+                </div>
+              </div>
+            </form>
+          </section>
+          <section>
+            <h3><ShieldAlert />两步验证（2FA / TOTP）</h3>
+            <p>
+              当前状态：<strong>{{
+                state.totpEnabled ? "已开启" : "未开启"
+              }}</strong
+              >。支持 Google Authenticator / 2FAS / 1Password
+              等标准验证器。如丢失设备可在终端运行
+              <code>sudo n-ui</code> 选 6 紧急关闭。
+            </p>
+            <template v-if="!state.totpEnabled">
+              <button v-if="!totpSetup" @click="startTOTPSetup">
+                <QrCode />生成绑定二维码
+              </button>
+              <div v-else class="share-box">
+                <div class="share-body">
+                  <svg
+                    class="qr"
+                    :viewBox="`0 0 ${totpSetup.qr.length + 8} ${totpSetup.qr.length + 8}`"
+                    shape-rendering="crispEdges"
+                    aria-label="2FA 二维码"
+                  >
+                    <rect
+                      x="0"
+                      y="0"
+                      :width="totpSetup.qr.length + 8"
+                      :height="totpSetup.qr.length + 8"
+                      fill="#ffffff"
+                    />
+                    <rect
+                      v-for="(pt, idx) in qrRects(totpSetup.qr)"
+                      :key="idx"
+                      :x="pt.x"
+                      :y="pt.y"
+                      width="1"
+                      height="1"
+                      fill="#102e30"
+                    />
+                  </svg>
+                  <div class="share-info">
+                    <label
+                      >手动输入密钥（Base32）
+                      <div class="row">
+                        <input type="text" :value="totpSetup.secret" readonly />
+                        <button
+                          type="button"
+                          @click="copyText(totpSetup!.secret, '已复制 2FA 密钥')"
+                        >
+                          <Copy />复制
+                        </button>
+                      </div>
+                    </label>
+                    <label
+                      >输入验证器显示的 6 位验证码<input
+                        type="text"
+                        inputmode="numeric"
+                        maxlength="6"
+                        v-model="totpEnableCode"
+                        placeholder="000000"
+                    /></label>
+                    <div class="row">
+                      <button
+                        class="primary"
+                        :disabled="totpEnableCode.trim().length !== 6"
+                        @click="confirmEnableTOTP"
+                      >
+                        确认启用 2FA
+                      </button>
+                      <button @click="totpSetup = null">取消</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </template>
+            <template v-else>
+              <div class="pair">
+                <label
+                  >当前管理员口令<input
+                    type="password"
+                    v-model="totpDisablePwd" /></label
+                ><label
+                  >当前 6 位动态验证码<input
+                    type="text"
+                    inputmode="numeric"
+                    maxlength="6"
+                    v-model="totpDisableCode"
+                    placeholder="000000"
+                /></label>
+              </div>
+              <button
+                :disabled="!totpDisablePwd || totpDisableCode.trim().length !== 6"
+                @click="disableTOTP"
+              >
+                关闭两步验证
+              </button>
+            </template>
+          </section>
+          <section>
+            <h3><Download />配置备份与恢复</h3>
+            <p>
+              备份包含代理入口、全部账号及密码、网站设置和面板路径，并附带
+              SHA-256 校验；不包含管理员口令哈希与 2FA 密钥，恢复不会锁死登录。
+            </p>
+            <div class="row">
+              <button class="primary" @click="downloadBackup">
+                <Download />下载配置备份
+              </button>
+            </div>
+            <label
+              >选择备份 JSON 文件<input
+                ref="backupInput"
+                type="file"
+                accept=".json"
+                @change="backupFile = file($event)"
+            /></label>
+            <button :disabled="!backupFile" @click="restoreFromBackup">
+              <Upload />恢复配置
+            </button>
+          </section>
+          <section>
+            <div class="line">
+              <h3><History />登录与安全审计日志</h3>
+              <button @click="loadAudit"><RefreshCw />刷新日志</button>
+            </div>
+            <p v-if="!audits.length">暂无审计记录。</p>
+            <div
+              v-for="(item, idx) in audits"
+              :key="item.time + '-' + idx"
+              class="line audit-row"
+            >
+              <div>
+                <b :class="item.ok ? 'ok-tag' : 'bad-tag'">{{
+                  item.ok ? "成功" : "失败"
+                }}</b>
+                <span> {{ item.action }} · {{ item.detail }}</span>
+              </div>
+              <small>{{ item.time }} · {{ item.ip }}</small>
+            </div>
+          </section>
+        </template>
       </fieldset>
     </main>
   </div>

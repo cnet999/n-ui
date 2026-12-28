@@ -146,6 +146,9 @@ func validate(c Config) error {
 		if seen[a.Name] || !match("[a-zA-Z0-9_.-]{1,64}", a.Name) || !match("[a-zA-Z0-9_.~-]{12,128}", a.Password) {
 			return errors.New("账号须唯一，密码 12–128 位，只使用英文、数字及 . _ ~ -")
 		}
+		if len(a.Remark) > 64 || strings.ContainsAny(a.Remark, "\r\n\x00") {
+			return errors.New("账号备注不能超过 64 字节或包含换行")
+		}
 		seen[a.Name] = true
 		if a.Expires != "" {
 			if _, e := time.Parse(time.RFC3339, a.Expires); e != nil {
@@ -158,8 +161,12 @@ func validate(c Config) error {
 
 func render(c Config, site string) []byte {
 	c.Domain = strings.ToLower(strings.TrimSpace(c.Domain))
+	protos := "h1 h2"
+	if c.QUIC {
+		protos = "h1 h2 h3"
+	}
 	var b bytes.Buffer
-	fmt.Fprintln(&b, "{\n admin unix//run/navie-core/admin.sock\n auto_https disable_redirects\n acme_ca https://acme-v02.api.letsencrypt.org/directory\n grace_period 10s\n}")
+	fmt.Fprintf(&b, "{\n admin unix//run/navie-core/admin.sock\n auto_https disable_redirects\n acme_ca https://acme-v02.api.letsencrypt.org/directory\n grace_period 10s\n servers :%d {\n  protocols %s\n }\n}\n", c.Port, protos)
 	fmt.Fprintf(&b, ":%d, %s:%d {\n", c.Port, c.Domain, c.Port)
 	if c.Cert == "file" {
 		fmt.Fprintf(&b, " tls %s %s\n", c.Chain, c.Key)
@@ -216,6 +223,7 @@ var running = isRunning
 var health = checkHealth
 var verify = probeSite
 var portFree = isPortFree
+var udpPortFree = isUDPPortFree
 
 func systemService(op string) error {
 	if runtime.GOOS != "linux" {
@@ -281,6 +289,41 @@ func procListening(port int, files ...string) (inUse bool, ok bool) {
 	return false, readable
 }
 
+// Check bound UDP listening sockets in /proc/net/udp{,6} (state 07 with remote port 0000).
+func procUDPListening(port int, files ...string) (inUse bool, ok bool) {
+	readable := false
+	for _, f := range files {
+		fd, err := os.Open(f)
+		if err != nil {
+			continue
+		}
+		readable = true
+		sc := bufio.NewScanner(fd)
+		first := true
+		for sc.Scan() {
+			if first {
+				first = false
+				continue
+			}
+			fields := strings.Fields(sc.Text())
+			if len(fields) < 4 || fields[3] != "07" || !strings.HasSuffix(fields[2], ":0000") {
+				continue
+			}
+			_, portHex, found := strings.Cut(fields[1], ":")
+			if !found {
+				continue
+			}
+			p, err := strconv.ParseUint(portHex, 16, 16)
+			if err == nil && int(p) == port {
+				fd.Close()
+				return true, true
+			}
+		}
+		fd.Close()
+	}
+	return false, readable
+}
+
 func isPortFree(port int) bool {
 	if runtime.GOOS == "linux" {
 		if inUse, ok := procListening(port, "/proc/net/tcp", "/proc/net/tcp6"); ok {
@@ -292,6 +335,20 @@ func isPortFree(port int) bool {
 		return false
 	}
 	l.Close()
+	return true
+}
+
+func isUDPPortFree(port int) bool {
+	if runtime.GOOS == "linux" {
+		if inUse, ok := procUDPListening(port, "/proc/net/udp", "/proc/net/udp6"); ok {
+			return !inUse
+		}
+	}
+	c, e := net.ListenPacket("udp", fmt.Sprintf(":%d", port))
+	if e != nil {
+		return false
+	}
+	c.Close()
 	return true
 }
 
@@ -308,6 +365,14 @@ func ports() map[int]bool {
 	p := map[int]bool{}
 	for _, x := range []int{80, 443, 8443} {
 		p[x] = portFree(x)
+	}
+	return p
+}
+
+func udpPorts() map[int]bool {
+	p := map[int]bool{}
+	for _, x := range []int{443, 8443} {
+		p[x] = udpPortFree(x)
 	}
 	return p
 }
@@ -400,7 +465,10 @@ func apply(c Config) (string, error) {
 	}
 	live := running()
 	if (!live || old.Port != c.Port) && !portFree(c.Port) {
-		return "", errors.New("端口已占用，请改用独立端口或先迁移原站")
+		return "", errors.New("TCP 端口已占用，请改用独立端口或先迁移原站")
+	}
+	if c.QUIC && (!live || old.Port != c.Port || !old.QUIC) && !udpPortFree(c.Port) {
+		return "", errors.New("UDP 端口已占用，无法开启 HTTP/3 (QUIC)，请关闭 QUIC 或更换端口")
 	}
 	site := c.Bundle
 	if c.Mode == "template" {

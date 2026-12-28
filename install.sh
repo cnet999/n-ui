@@ -32,6 +32,7 @@ fi
 install -d /usr/local/lib/navie
 install -m 0755 "navie-linux-$arch" /usr/local/lib/navie/panel
 install -m 0755 navie /usr/local/sbin/navie
+install -m 0755 n-ui /usr/local/sbin/n-ui
 install -m 0755 renew /usr/local/lib/navie/renew
 install -m 0644 navie*.service navie*.timer /etc/systemd/system/
 access_state=existing
@@ -57,4 +58,4 @@ ss -ltn '( sport = :80 or sport = :443 or sport = :7891 )'
 systemctl enable navie-core.service navie.service navie-renew.timer
 systemctl restart navie-renew.timer
 /usr/local/sbin/navie install-access "$access_state"
-echo '安装完成。运行 sudo navie access 更改面板入口，sudo navie status 查看当前地址，如需 DNS 自动签发或源码编译核心请运行 sudo navie tools。'
+echo '安装完成。运行 sudo n-ui 打开交互管理菜单，sudo navie status 查看当前地址；如需 DNS 自动签发或源码编译核心请运行 sudo navie tools。'
