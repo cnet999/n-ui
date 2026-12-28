@@ -1,0 +1,18 @@
+[Unit]
+Description=navie web panel
+After=network.target navie-core.service
+[Service]
+User=navie
+Group=navie
+Environment=NAVIE_HOME=/var/lib/navie
+Environment=HOME=/var/lib/navie
+Environment=PATH=/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=/etc/navie/panel.env
+WorkingDirectory=/var/lib/navie
+ExecStart=/usr/local/lib/navie/panel
+Restart=on-failure
+UMask=0027
+PrivateTmp=yes
+ProtectHome=yes
+[Install]
+WantedBy=multi-user.target

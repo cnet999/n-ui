@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+[[ $EUID == 0 ]] || {
+  echo '请使用 sudo bash install.sh'
+  exit 1
+}
+. /etc/os-release
+[[ $ID == debian || $ID == ubuntu ]] && [[ -d /run/systemd/system ]] || {
+  echo '需要 Debian / Ubuntu + systemd'
+  exit 1
+}
+arch=$(dpkg --print-architecture)
+[[ $arch == amd64 || $arch == arm64 ]] || exit 1
+sha256sum -c SHA256SUMS
+apt-get update
+apt-get install -y ca-certificates curl openssl sudo xz-utils iproute2 socat
+for u in navie navie-core; do
+  if ! id "$u" > /dev/null 2>&1; then
+    useradd -r -U -d "/var/lib/$u" -s /usr/sbin/nologin "$u"
+  elif [[ $(getent passwd "$u" | cut -d: -f6,7) != "/var/lib/$u:/usr/sbin/nologin" ]]; then
+    echo "已有同名账号 $u，请先检查"
+    exit 1
+  fi
+done
+install -d -m 0750 -o navie -g navie /var/lib/navie{,/core,/public,/certs}
+install -d -m 0750 -o navie-core -g navie-core /var/lib/navie-core
+install -d -m 0750 -g navie /etc/navie /etc/navie/certs
+if [[ ! -d /etc/navie/panel ]]; then
+  install -d -m 0750 -o root -g navie /etc/navie/panel
+fi
+install -d /usr/local/lib/navie
+install -m 0755 "navie-linux-$arch" /usr/local/lib/navie/panel
+install -m 0755 navie /usr/local/sbin/navie
+install -m 0755 renew /usr/local/lib/navie/renew
+install -m 0644 navie*.service navie*.timer /etc/systemd/system/
+access_state=existing
+if [[ ! -f /etc/navie/panel.env ]]; then
+  access_state=new
+  echo 'NAVIE_ADDR=127.0.0.1:7891' > /etc/navie/panel.env
+fi
+cat > /etc/sudoers.d/navie.tmp << 'EOF'
+navie ALL=(root) NOPASSWD: /usr/bin/systemctl start navie-core.service, /usr/bin/systemctl stop navie-core.service, /usr/bin/systemctl restart navie-core.service, /usr/bin/systemctl reload navie-core.service, /usr/bin/systemctl reload-or-restart navie-core.service, /usr/bin/systemctl start navie-check.service, /usr/bin/systemctl start navie-inspect.service, /usr/bin/systemctl start navie-validate.service
+EOF
+chmod 0440 /etc/sudoers.d/navie.tmp
+visudo -cf /etc/sudoers.d/navie.tmp
+mv /etc/sudoers.d/navie.tmp /etc/sudoers.d/navie
+systemctl daemon-reload
+if [[ ! -s /var/lib/navie/panel.db ]]; then
+  pw=$(openssl rand -hex 16)
+  printf '%s' "$pw" | runuser -u navie -- env NAVIE_HOME=/var/lib/navie /usr/local/lib/navie/panel reset
+  echo "初始管理员口令（请立即保存） $pw"
+fi
+chmod 0600 /var/lib/navie/panel.db
+ss -ltn '( sport = :80 or sport = :443 or sport = :7891 )'
+systemctl enable navie-core.service navie.service navie-renew.timer
+systemctl restart navie-renew.timer
+/usr/local/sbin/navie install-access "$access_state"
+echo '安装完成。运行 sudo navie access 更改面板入口，sudo navie status 查看当前地址。'

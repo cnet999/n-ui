@@ -1,0 +1,16 @@
+[Unit]
+Description=navie validate
+[Service]
+Type=oneshot
+User=navie-core
+SupplementaryGroups=navie
+Environment=HOME=/tmp
+WorkingDirectory=/tmp
+ExecStart=/var/lib/navie/core/staged validate --config /var/lib/navie/core/Caddyfile --adapter caddyfile
+PrivateTmp=yes
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+InaccessiblePaths=-/var/lib/navie/.acme.sh -/var/lib/navie/panel.db
+TimeoutStartSec=30

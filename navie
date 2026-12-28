@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $EUID == 0 ]] || {
+  echo '请使用 sudo navie'
+  exit 1
+}
+home=/var/lib/navie
+envfile=/etc/navie/panel.env
+as_panel() { runuser -u navie -- env HOME="$home" NAVIE_HOME="$home" "$@"; }
+read_access() {
+  local addr
+  addr=$(sed -n 's/^NAVIE_ADDR=//p' "$envfile")
+  port=${addr##*:}
+  bind=${addr%:*}
+  host=$(sed -n 's/^NAVIE_HOST=//p' "$envfile")
+  proxy=$(sed -n 's/^NAVIE_PROXY_HOST=//p' "$envfile")
+  scheme=http
+  if grep -q '^NAVIE_TLS=.' "$envfile"; then scheme=https; fi
+  if [[ -z $host ]]; then
+    host=$bind
+  elif [[ $host == *:* ]]; then host="[$host]"; fi
+}
+show_access() {
+  read_access
+  echo "面板监听 $bind:$port"
+  echo "访问地址 $scheme://$host:$port/"
+  if [[ $bind == 127.0.0.1 ]]; then
+    echo "SSH 隧道：ssh -N -L $port:127.0.0.1:$port USER@SERVER"
+    if [[ -n $proxy ]]; then
+      echo "HTTPS 反代入口 https://$proxy/，保留原始 Host"
+    else
+      echo "同机 Lucky 请开启「使用目标地址 Host 请求头」，后端使用 http://127.0.0.1:$port"
+    fi
+  elif [[ $scheme == http ]]; then
+    echo '注意：IP 直连采用明文 HTTP，仅适合受信任的隔离网络。'
+  fi
+}
+check_access() {
+  read_access
+  local target=$bind
+  case "$bind" in
+    0.0.0.0) target=127.0.0.1 ;;
+    '[::]') target='[::1]' ;;
+  esac
+  # Probe our own listener with the configured Host. TLS identity and key
+  # were checked before writing the config. Do not rely on external DNS.
+  for _ in {1..10}; do
+    if systemctl is-active --quiet navie.service \
+      && curl -kfSs --noproxy '*' --max-time 2 -H "Host: $host:$port" "$scheme://$target:$port/" 2> /dev/null | grep -q 'id="app"'; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+switch_access() {
+  local tmp
+  tmp=$(mktemp "$envfile.XXXXXXXX")
+  if ! as_panel /usr/local/lib/navie/panel access "$@" > "$tmp"; then
+    rm -f -- "$tmp"
+    echo '未更改面板入口。' >&2
+    return 1
+  fi
+  if [[ ! -s $tmp ]]; then
+    rm -f -- "$tmp"
+    echo '保留原入口。'
+    if [[ ${installing:-0} == 1 ]]; then systemctl restart navie.service; fi
+    show_access
+    return 0
+  fi
+  cp -p "$envfile" "$envfile.bak"
+  mv -- "$tmp" "$envfile"
+  if ! systemctl restart navie.service || ! check_access; then
+    cp -p "$envfile.bak" "$envfile"
+    systemctl reset-failed navie.service || true
+    if systemctl restart navie.service && check_access; then
+      echo '切换失败，已恢复原入口。请检查 IP、端口占用或证书。' >&2
+      show_access
+    else
+      echo '已还原配置，但面板未通过检查。运行 sudo navie logs 或 sudo navie local 另一个空闲端口。' >&2
+    fi
+    return 1
+  fi
+  show_access
+}
+case "${1:-help}" in
+  version) /usr/local/lib/navie/panel version ;;
+  status)
+    echo "面板版本 $(/usr/local/lib/navie/panel version)"
+    show_access
+    echo "面板 $(systemctl is-active navie.service || true) · 核心 $(systemctl is-active navie-core.service || true)"
+    ;;
+  reset)
+    read -rsp '新管理员口令（12–72 字节） ' pwd
+    echo
+    printf '%s' "$pwd" | as_panel /usr/local/lib/navie/panel reset
+    systemctl restart navie.service
+    ;;
+  access)
+    show_access
+    switch_access
+    ;;
+  install-access)
+    installing=1
+    if [[ ! -t 0 ]]; then
+      echo '非交互安装，使用已有配置或默认本机入口。可稍后运行 sudo navie access。'
+      systemctl restart navie.service
+      show_access
+    elif [[ ${2:-} == new ]]; then
+      switch_access new
+    else
+      show_access
+      switch_access
+    fi
+    ;;
+  local | ip | proxy | public)
+    switch_access "$@"
+    ;;
+  tools)
+    apt-get update
+    apt-get install -y golang-go git build-essential
+    if [[ ! -x $home/.acme.sh/acme.sh ]]; then
+      as_panel bash -ec 'umask 077; tmp=$(mktemp -d); cd "$tmp"; curl -fsSL https://github.com/acmesh-official/acme.sh/archive/refs/tags/3.1.8.tar.gz -o acme.tar.gz; tar -xzf acme.tar.gz; cd acme.sh-3.1.8; ./acme.sh --install --nocron --no-profile --home "$HOME/.acme.sh"'
+    fi
+    systemctl restart navie.service
+    ;;
+  logs) journalctl -u navie -u navie-core -u navie-renew -n 80 --no-pager ;;
+  start | stop | restart) systemctl "$1" navie.service ;;
+  *)
+    echo 'sudo navie access  交互设置面板入口'
+    echo 'navie version | status | reset | local [端口] | ip 网卡IP [端口] [访问IP] | proxy 域名[:外部端口] [本机端口] | public 端口 域名或IP 证书路径 私钥路径 | tools | logs | start | stop | restart'
+    ;;
+esac

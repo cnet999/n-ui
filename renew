@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+if [ "${1:-}" = cron ]; then
+  cd /var/lib/navie
+  status=0
+  .acme.sh/acme.sh --cron --home /var/lib/navie/.acme.sh || status=$?
+  echo "$(date -Is) DNS 续期检查退出码 $status" >> renewal.log
+  exit "$status"
+fi
+if systemctl is-active --quiet navie-core.service; then
+  sudo -n /usr/bin/systemctl reload navie-core.service
+fi

@@ -1,0 +1,14 @@
+.tools/
+go.zip
+node_modules/
+dist/
+release/
+state/
+*.exe
+.cache/
+*.db*
+*.pem
+*.key
+.env*
+*.log
+__pycache__/

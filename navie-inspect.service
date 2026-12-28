@@ -1,0 +1,16 @@
+[Unit]
+Description=navie inspect
+[Service]
+Type=oneshot
+User=navie-core
+SupplementaryGroups=navie
+Environment=HOME=/tmp
+WorkingDirectory=/tmp
+ExecStart=/bin/sh -ec '/var/lib/navie/core/staged list-modules | grep -Fx http.handlers.forward_proxy'
+PrivateTmp=yes
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+InaccessiblePaths=-/var/lib/navie/.acme.sh -/var/lib/navie/panel.db
+TimeoutStartSec=30

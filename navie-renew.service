@@ -1,0 +1,9 @@
+[Unit]
+Description=navie DNS certificate renewal
+ConditionPathExists=/var/lib/navie/.acme.sh/acme.sh
+[Service]
+User=navie
+Environment=HOME=/var/lib/navie
+Type=oneshot
+UMask=0077
+ExecStart=/usr/local/lib/navie/renew cron

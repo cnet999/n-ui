@@ -1,0 +1,28 @@
+[Unit]
+Description=navie Caddy
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/var/lib/navie/core/Caddyfile
+ConditionPathExists=/var/lib/navie/core/caddy
+[Service]
+User=navie-core
+Group=navie-core
+SupplementaryGroups=navie
+Environment=HOME=/var/lib/navie-core
+WorkingDirectory=/var/lib/navie-core
+RuntimeDirectory=navie-core
+RuntimeDirectoryMode=0700
+ExecStart=/var/lib/navie/core/caddy run --config /var/lib/navie/core/Caddyfile --adapter caddyfile
+ExecReload=/var/lib/navie/core/caddy reload --config /var/lib/navie/core/Caddyfile --adapter caddyfile --address unix//run/navie-core/admin.sock --force
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+InaccessiblePaths=-/var/lib/navie/.acme.sh -/var/lib/navie/panel.db
+ReadWritePaths=/var/lib/navie-core /run/navie-core
+PrivateTmp=yes
+ProtectHome=yes
+Restart=on-failure
+UMask=0077
+[Install]
+WantedBy=multi-user.target
