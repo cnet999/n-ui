@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# mypanel 1.3.1 — download the matching native release, then run its installer.
+# n-ui 1.3.1 — download the matching native release, then run its installer.
 set -euo pipefail
 
 deploy() (
@@ -28,9 +28,9 @@ deploy() (
   dir=$(mktemp -d)
   trap 'rm -rf -- "$dir"' EXIT
   cd "$dir"
-  echo "正在下载 mypanel $version ($arch)…"
+  echo "正在下载 n-ui $version ($arch)…"
   curl --proto '=https' --proto-redir '=https' -fLsS --retry 3 --connect-timeout 20 --max-time 300 \
-    "https://github.com/cnet999/mypanel/releases/download/v$version/$file" -o "$file"
+    "https://github.com/cnet999/n-ui/releases/download/v$version/$file" -o "$file"
   printf '%s  %s\n' "$expected" "$file" | sha256sum -c -
   tar -xzf "$file" --no-same-owner
   # curl | bash consumes stdin. Reconnect the installer to the user's terminal.

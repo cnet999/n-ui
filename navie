@@ -138,7 +138,7 @@ case "${1:-help}" in
     systemctl restart navie.service
     ;;
   update)
-    tag=$(curl -fsSL https://api.github.com/repos/cnet999/mypanel/releases/latest | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+    tag=$(curl -fsSL https://api.github.com/repos/cnet999/n-ui/releases/latest | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
     if [[ ! $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
       echo '未能获取最新版本标签，请检查网络。' >&2
       exit 1
@@ -149,7 +149,7 @@ case "${1:-help}" in
       echo '已是最新版本。'
       exit 0
     fi
-    curl -fsSL "https://raw.githubusercontent.com/cnet999/mypanel/$tag/deploy.sh" | bash
+    curl -fsSL "https://raw.githubusercontent.com/cnet999/n-ui/$tag/deploy.sh" | bash
     ;;
   logs) journalctl -u navie -u navie-core -u navie-renew -n 80 --no-pager ;;
   start | stop | restart) systemctl "$1" navie.service ;;
