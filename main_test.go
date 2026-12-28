@@ -554,6 +554,65 @@ func TestZip(t *testing.T) {
 	}
 }
 
+func TestUploadHTMLSite(t *testing.T) {
+	fixture(t)
+	local = true
+	pw, _ := bcrypt.GenerateFromPassword([]byte("test-password"), bcrypt.MinCost)
+	set("admin", string(pw))
+
+	// Valid HTML with UTF-8 BOM and Chinese content.
+	bomHTML := "\xef\xbb\xbf<!doctype html><html><body><h1>测试主页</h1></body></html>"
+	id, err := unpackSite(strings.NewReader(bomHTML), "html")
+	if err != nil {
+		t.Fatalf("valid html rejected: %v", err)
+	}
+	saved, err := os.ReadFile("public/" + id + "/index.html")
+	if err != nil || string(saved) != bomHTML {
+		t.Fatalf("saved html mismatch: %v %q", err, string(saved))
+	}
+
+	// Invalid inputs must be rejected.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"empty", "   \n\t "},
+		{"plain-text", "hello without tags"},
+		{"nul-bytes", "<html>\x00</html>"},
+		{"invalid-utf8", "<html>\xff\xfe</html>"},
+		{"zip-magic", "PK\x03\x04<html></html>"},
+		{"elf-magic", "\x7fELF<html></html>"},
+	} {
+		if _, err := unpackSite(strings.NewReader(tc.body), "html"); err == nil {
+			t.Errorf("expected %s rejected", tc.name)
+		}
+	}
+
+	// Verify HTTP endpoint /api/bundle?type=html end-to-end.
+	h := routes()
+	lreq := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/login", strings.NewReader(`{"Password":"test-password"}`))
+	lreq.Header.Set("X-Navie", "1")
+	lw := httptest.NewRecorder()
+	h.ServeHTTP(lw, lreq)
+	cookie := lw.Result().Cookies()[0]
+
+	req := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/bundle?type=html", strings.NewReader("<!doctype html><h1>OK</h1>"))
+	req.Header.Set("X-Navie", "1")
+	req.AddCookie(cookie)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != 200 {
+		t.Fatalf("bundle?type=html failed: %d %s", w.Code, w.Body.String())
+	}
+	var bundleID string
+	if err := json.Unmarshal(w.Body.Bytes(), &bundleID); err != nil || !match("[a-f0-9]{48}", bundleID) {
+		t.Fatalf("bad bundle id: %s", w.Body.String())
+	}
+	if !exists("public/" + bundleID + "/index.html") {
+		t.Fatal("index.html not created")
+	}
+}
+
 func TestCore(t *testing.T) {
 	if !tagOK("v2.11.7-naive2") || tagOK("v2.3.1-naive;exit") {
 		t.Fatal("tag")

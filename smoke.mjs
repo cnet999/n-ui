@@ -27,8 +27,16 @@ try {
   const click = name => page.getByRole('button', { name, exact: true }).click()
   await click('登录')
   await page.locator('.hero').waitFor()
-  await page.locator('.line', { hasText: '面板版本' }).getByText('1.3.0').waitFor()
+  await page.locator('.line', { hasText: '面板版本' }).getByText('1.3.1').waitFor()
   await page.locator('.line', { hasText: 'UDP 端口 (QUIC)' }).waitFor()
+  // Verify the arrow icon inside the hero button is sized like an icon and does not overlap text.
+  const heroBtn = page.locator('.hero button')
+  const heroSvg = page.locator('.hero button svg')
+  const btnBox = await heroBtn.boundingBox()
+  const svgBox = await heroSvg.boundingBox()
+  assert(btnBox && svgBox, 'missing hero button or arrow icon box')
+  assert(svgBox.width <= 24 && svgBox.height <= 24, `hero arrow icon stretched: ${svgBox.width}x${svgBox.height}`)
+  assert(svgBox.x >= btnBox.x + 40, `hero arrow overlaps button text: svg.x=${svgBox.x} btn.x=${btnBox.x}`)
 
   // Verify saving panel settings (same path /) does NOT wipe unsaved Proxy & Accounts edits.
   await click('代理与账号')
@@ -82,6 +90,15 @@ try {
   await click('网站部署')
   await page.getByLabel('网站标题').fill('验证网站')
   await page.locator('.preview').getByText('验证网站').waitFor()
+  // Test direct single HTML file upload in Static Website mode.
+  await click('静态网站')
+  await page.locator('input[type="file"]').setInputFiles({
+    name: 'landing.html',
+    mimeType: 'text/html',
+    buffer: Buffer.from('<!doctype html><html lang="zh"><body><h1>单页静态站点</h1></body></html>'),
+  })
+  await page.getByText('已暂存 landing.html，请保存并应用').waitFor()
+  await click('内置模板')
   await click('证书管理')
   await click('核心管理')
   await click('代理与账号')

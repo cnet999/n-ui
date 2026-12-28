@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 func publish(c Config) (string, error) {
@@ -24,6 +25,51 @@ func publish(c Config) (string, error) {
 		return "", e
 	}
 	return id, atomic(dir+"/index.html", b.Bytes(), 0640)
+}
+
+func unpackSite(r io.Reader, kind string) (string, error) {
+	if strings.EqualFold(strings.TrimSpace(kind), "html") {
+		return unpackHTML(r)
+	}
+	return unpack(r)
+}
+
+func unpackHTML(r io.Reader) (id string, err error) {
+	const maxHTML = 16 << 20
+	data, e := io.ReadAll(io.LimitReader(r, maxHTML+1))
+	if e != nil {
+		return "", readLimitedError(e)
+	}
+	if len(data) > maxHTML {
+		return "", errors.New("单个 HTML 文件不能超过 16 MiB")
+	}
+	if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
+		return "", errors.New("请上传 UTF-8 编码的 HTML 文本文件")
+	}
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf}))
+	if len(trimmed) == 0 {
+		return "", errors.New("HTML 文件不能为空")
+	}
+	if bytes.HasPrefix(trimmed, []byte("PK\x03\x04")) || bytes.HasPrefix(trimmed, []byte("\x7fELF")) {
+		return "", errors.New("文件内容不是有效的 HTML")
+	}
+	if !bytes.Contains(trimmed, []byte("<")) || !bytes.Contains(trimmed, []byte(">")) {
+		return "", errors.New("请上传有效的 HTML 文件")
+	}
+	id = token()
+	dir := "public/" + id
+	if e = os.MkdirAll(dir, 0750); e != nil {
+		return "", e
+	}
+	defer func() {
+		if err != nil {
+			os.RemoveAll(dir)
+		}
+	}()
+	if e = atomic(dir+"/index.html", data, 0640); e != nil {
+		return "", e
+	}
+	return id, nil
 }
 
 func unpack(r io.Reader) (id string, err error) {

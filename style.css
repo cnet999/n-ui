@@ -302,7 +302,7 @@ code {
   overflow: hidden;
   padding: 32px;
 }
-.hero svg {
+.hero > svg {
   position: absolute;
   right: 0;
   bottom: 0;

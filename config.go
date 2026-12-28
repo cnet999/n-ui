@@ -133,7 +133,7 @@ func validate(c Config) error {
 		}
 	case "zip":
 		if !match("[a-f0-9]{48}", c.Bundle) || !exists("public/"+c.Bundle+"/index.html") {
-			return errors.New("请上传含 index.html 的站点压缩包")
+			return errors.New("请上传静态网站文件（HTML 文件或含 index.html 的 ZIP 压缩包）")
 		}
 	case "reverse":
 		if e := validateUpstream(c.Upstream, c.Domain, c.Port); e != nil {

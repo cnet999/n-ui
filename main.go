@@ -851,7 +851,7 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 		}
 		return nil, errors.New("账号不存在或已停用")
 	case "bundle":
-		return unpack(r.Body)
+		return unpackSite(r.Body, r.URL.Query().Get("type"))
 	case "cert":
 		return certificate(r)
 	case "dns":

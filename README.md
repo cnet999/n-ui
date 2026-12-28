@@ -1,4 +1,4 @@
-# mypanel (navie) 1.3.0
+# mypanel (navie) 1.3.1
 
 适用于启用 `systemd` 的 **Debian / Ubuntu** 服务器，支持 **AMD64** 与 **ARM64**。
 
@@ -21,7 +21,7 @@ apt-get update && apt-get install -y ca-certificates curl
 ### 2. 一键安装 / 升级
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/cnet999/mypanel/v1.3.0/deploy.sh | bash
+curl -fsSL https://raw.githubusercontent.com/cnet999/mypanel/v1.3.1/deploy.sh | bash
 ```
 
 安装脚本会自动识别架构、校验发布包 SHA-256、创建独立隔离账号（`navie` 与 `navie-core`）、安装 `n-ui` 快捷管理菜单并注册 systemd 服务。
@@ -77,7 +77,7 @@ sudo navie tools
 进入 **「网站部署」**，选择一种伪装站点发布方式：
 
 * **内置模板**：选择「林间 · 工作室」或「夜读 · 日志」，编辑标题与正文并实时预览。
-* **静态网站**：上传根目录包含 `index.html` 的 `.zip` 压缩包（最多 4000 个文件、解压上限 200 MiB，自动过滤隐藏文件与不安全路径）。
+* **静态网站**：支持直接上传单个 `.html` / `.htm` 文件（自动保存为首页 `index.html`，单文件上限 16 MiB），也支持上传根目录包含 `index.html` 的 `.zip` 压缩包（最多 4000 个文件、解压上限 200 MiB，自动过滤隐藏文件与不安全路径）。
 * **反向代理**：
   * 反代本机已有站点：例如 `http://127.0.0.1:8080` 或 `http://[::1]:8080`（保留原始 `Host` 请求头）。
   * 反代外部 HTTPS 网站作伪装站：例如 `https://example.org`（自动设置上游 `Host` 请求头，支持与代理同为 443 端口）。

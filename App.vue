@@ -566,15 +566,23 @@ function time(e: Event) {
 }
 
 function zip(e: Event) {
+  const input = e.target as HTMLInputElement;
   const f = file(e);
-  if (f)
-    job(
-      "解压",
-      async () => {
-        c.value.Bundle = await api("bundle", f);
-      },
-      "网站已暂存，请保存并应用",
-    );
+  if (!f) return;
+  const isHTML = /\.(html?|xhtml)$/i.test(f.name) || f.type === "text/html";
+  job(
+    isHTML ? "上传网页" : "解压",
+    async () => {
+      try {
+        c.value.Bundle = await api(isHTML ? "bundle?type=html" : "bundle", f);
+      } catch (err) {
+        input.value = "";
+        throw err;
+      }
+      return `已暂存 ${f.name}，请保存并应用`;
+    },
+    "",
+  );
 }
 
 function requestCert(dns: boolean) {
@@ -1059,13 +1067,20 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                 {{ c.Description }}
               </div></template
             >
-            <label v-if="c.Mode === 'zip'"
-              >ZIP 根目录需含 index.html<input
-                type="file"
-                accept=".zip"
-                @change="zip"
-              />{{ c.Bundle ? "已选择 " + c.Bundle.slice(0, 8) : "" }}</label
-            >
+            <template v-if="c.Mode === 'zip'">
+              <label
+                >上传单个 HTML 文件（.html / .htm）或根目录含 index.html 的 ZIP
+                压缩包<input
+                  type="file"
+                  accept=".html,.htm,.zip,text/html,application/zip"
+                  @change="zip"
+                />{{ c.Bundle ? "已选择 " + c.Bundle.slice(0, 8) : "" }}</label
+              >
+              <p>
+                直接上传 HTML 文件将自动保存为首页 index.html（单文件上限 16
+                MiB）；多文件站点请打包为 ZIP 且根目录包含 index.html。
+              </p>
+            </template>
             <template v-if="c.Mode === 'reverse'">
               <label
                 >已有网站或伪装目标地址<input
