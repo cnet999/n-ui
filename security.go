@@ -5,11 +5,13 @@ import (
 	"crypto/rand"
 	"crypto/sha1"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/base32"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"golang.org/x/crypto/bcrypt"
 	"io"
 	"net/url"
 	"strings"
@@ -46,15 +48,20 @@ type BackupPayload struct {
 }
 
 var (
-	pathMu      sync.RWMutex
-	cachedPath  string
-	pendingMu   sync.Mutex
-	pendingTOTP struct {
-		secret  string
-		expires time.Time
-	}
-	auditMu sync.Mutex
+	pathMu       sync.RWMutex
+	cachedPath   string
+	pendingMu    sync.Mutex
+	pendingTOTPs = map[string]pendingTOTPEntry{}
+	auditMu      sync.Mutex
 )
+
+type pendingTOTPEntry struct {
+	secret  string
+	expires time.Time
+}
+
+var errTOTPAlreadyEnabled = errors.New("两步验证已开启，如需更换验证器请先关闭两步验证后再重新绑定")
+var beforeTOTPCommit func()
 
 func normalizePanelPath(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
@@ -211,7 +218,27 @@ func saveTOTP(st totpState) error {
 	return set("totp", string(b))
 }
 
-func setupTOTP(adminUser, host string) (map[string]any, error) {
+func clearPendingTOTPs(sid string) {
+	pendingMu.Lock()
+	if sid == "" {
+		clear(pendingTOTPs)
+	} else {
+		delete(pendingTOTPs, sid)
+	}
+	pendingMu.Unlock()
+}
+
+func setupTOTP(sid, adminUser, host string) (map[string]any, error) {
+	if sid == "" {
+		return nil, errors.New("会话无效，请重新登录")
+	}
+	st, err := loadTOTP()
+	if err != nil {
+		return nil, err
+	}
+	if st.Enabled {
+		return nil, errTOTPAlreadyEnabled
+	}
 	account := strings.TrimSpace(adminUser)
 	if account == "" {
 		account = defaultAdminUser
@@ -225,30 +252,146 @@ func setupTOTP(adminUser, host string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	now := time.Now()
 	pendingMu.Lock()
-	pendingTOTP.secret = secret
-	pendingTOTP.expires = time.Now().Add(10 * time.Minute)
+	for k, v := range pendingTOTPs {
+		if now.After(v.expires) {
+			delete(pendingTOTPs, k)
+		}
+	}
+	pendingTOTPs[sid] = pendingTOTPEntry{
+		secret:  secret,
+		expires: now.Add(10 * time.Minute),
+	}
 	pendingMu.Unlock()
 	return map[string]any{"secret": secret, "uri": uri, "qr": qr}, nil
 }
 
-func enableTOTP(code string) error {
+func enableTOTP(sid, code string) error {
+	if sid == "" {
+		return errors.New("会话无效，请重新登录")
+	}
+	now := time.Now()
 	pendingMu.Lock()
-	secret := pendingTOTP.secret
-	exp := pendingTOTP.expires
+	entry, ok := pendingTOTPs[sid]
+	if ok && now.After(entry.expires) {
+		delete(pendingTOTPs, sid)
+		ok = false
+	}
 	pendingMu.Unlock()
-	if secret == "" || time.Now().After(exp) {
+	if !ok || entry.secret == "" {
 		return errors.New("两步验证绑定已过期，请重新生成二维码")
 	}
-	if !verifyTOTP(secret, code, time.Now()) {
+	if !verifyTOTP(entry.secret, code, now) {
 		return errors.New("6 位动态验证码不正确")
 	}
-	if err := saveTOTP(totpState{Secret: secret, Enabled: true}); err != nil {
+	if hook := beforeTOTPCommit; hook != nil {
+		hook()
+	}
+
+	credMu.Lock()
+	defer credMu.Unlock()
+
+	tx, err := db.Begin()
+	if err != nil {
 		return err
 	}
+	defer tx.Rollback()
+
+	var rawTOTP string
+	if err := tx.QueryRow("SELECT v FROM kv WHERE k='totp'").Scan(&rawTOTP); err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	var live totpState
+	if rawTOTP != "" && json.Unmarshal([]byte(rawTOTP), &live) == nil && live.Enabled {
+		clearPendingTOTPs(sid)
+		return errTOTPAlreadyEnabled
+	}
+
+	// Re-check pending entry under credMu so a single session cannot double-consume it concurrently.
 	pendingMu.Lock()
-	pendingTOTP.secret = ""
+	curEntry, stillPending := pendingTOTPs[sid]
+	if !stillPending || curEntry.secret != entry.secret || time.Now().After(curEntry.expires) {
+		pendingMu.Unlock()
+		return errors.New("两步验证绑定已过期，请重新生成二维码")
+	}
 	pendingMu.Unlock()
+
+	encoded, err := json.Marshal(totpState{Secret: entry.secret, Enabled: true})
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec("INSERT OR REPLACE INTO kv VALUES('totp',?)", string(encoded)); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	// Consume all pending setup states once first-time binding succeeds.
+	clearPendingTOTPs("")
+	return nil
+}
+
+func disableTOTP(password, code string) error {
+	snap, err := readAdminSnapshot()
+	if err != nil {
+		return errors.New("读取管理员凭据失败")
+	}
+	if snap.hash == "" || bcrypt.CompareHashAndPassword([]byte(snap.hash), []byte(password)) != nil {
+		return errors.New("当前口令错误")
+	}
+	if !snap.totpEnabled {
+		return errors.New("尚未启用两步验证")
+	}
+	if !verifyTOTP(snap.totpSecret, code, time.Now()) {
+		return errors.New("6 位动态验证码不正确")
+	}
+
+	credMu.Lock()
+	defer credMu.Unlock()
+
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	readKV := func(k string) (string, error) {
+		var v string
+		e := tx.QueryRow("SELECT v FROM kv WHERE k=?", k).Scan(&v)
+		if e == sql.ErrNoRows {
+			return "", nil
+		}
+		return v, e
+	}
+	liveVer, err := readKV("admin_ver")
+	if err != nil {
+		return err
+	}
+	liveHash, err := readKV("admin")
+	if err != nil {
+		return err
+	}
+	rawTOTP, err := readKV("totp")
+	if err != nil {
+		return err
+	}
+	var liveTOTP totpState
+	if rawTOTP != "" {
+		_ = json.Unmarshal([]byte(rawTOTP), &liveTOTP)
+	}
+	if liveVer != snap.ver || liveHash != snap.hash || !liveTOTP.Enabled || liveTOTP.Secret != snap.totpSecret {
+		return errCredentialConflict
+	}
+
+	encoded, _ := json.Marshal(totpState{Enabled: false})
+	if _, err := tx.Exec("INSERT OR REPLACE INTO kv VALUES('totp',?)", string(encoded)); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	clearPendingTOTPs("")
 	return nil
 }
 

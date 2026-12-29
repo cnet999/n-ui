@@ -55,7 +55,7 @@ try {
   await page.getByLabel('管理员密码').fill(pwd)
   await click('登录')
   await page.locator('.hero').waitFor()
-  await page.locator('.line', { hasText: '面板版本' }).getByText('1.5.0').waitFor()
+  await page.locator('.line', { hasText: '面板版本' }).getByText('1.6.0').waitFor()
   await page.locator('.line', { hasText: '管理员账号' }).getByText(initUser).waitFor()
   await page.locator('.line', { hasText: 'UDP 端口 (QUIC)' }).waitFor()
 
@@ -84,8 +84,15 @@ try {
   // 1) Enter unsaved admin username & password edits on Panel Settings.
   await click('面板设置')
   await page.getByText(`用户 ${initUser} 登录成功`).waitFor()
+  // Finding #04 regression: verify password label uses UTF-8 bytes ("12–72 字节") and test 24/25 Chinese chars (72/75 bytes).
   const adminUserField = page.getByLabel(/管理员用户名/)
-  const nextPwdField = page.getByLabel(/新登录密码/)
+  const nextPwdField = page.getByLabel('新登录密码 · 12–72 字节（留空仅修改用户名）')
+  await nextPwdField.fill('测'.repeat(24))
+  await page.getByText('密码长度符合要求（72 字节）').waitFor()
+  await nextPwdField.fill('测'.repeat(25))
+  await page.getByText('当前 75 字节，需为 12–72 字节').waitFor()
+  assert.equal(await page.getByRole('button', { name: '保存登录凭据', exact: true }).isDisabled(), true)
+
   await adminUserField.fill('draft_user_keep')
   await nextPwdField.fill(nextPwd)
 

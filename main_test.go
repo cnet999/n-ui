@@ -102,10 +102,17 @@ func fixture(t *testing.T) {
 	pathMu.Lock()
 	cachedPath = ""
 	pathMu.Unlock()
-	pendingMu.Lock()
-	pendingTOTP.secret = ""
-	pendingMu.Unlock()
-	t.Cleanup(func() { db.Close() })
+	clearPendingTOTPs("")
+	beforeCredentialsCommit = nil
+	beforeLoginIssue = nil
+	beforeTOTPCommit = nil
+	t.Cleanup(func() {
+		beforeCredentialsCommit = nil
+		beforeLoginIssue = nil
+		beforeTOTPCommit = nil
+		clearPendingTOTPs("")
+		db.Close()
+	})
 }
 
 func TestSessions(t *testing.T) {
@@ -863,6 +870,8 @@ func TestPasswordWhitespaceParityWebAndCLI(t *testing.T) {
 		{"internal-spaces", "correct horse battery", true},
 		{"plain-12-boundary", "plain12bytes", true},
 		{"plain-72-boundary", strings.Repeat("p", 72), true},
+		{"utf8-24-hanzi-72-bytes", strings.Repeat("测", 24), true},
+		{"utf8-25-hanzi-75-bytes", strings.Repeat("测", 25), false},
 		{"too-short-11-with-space", " 1234567890", false},
 		{"too-short-11-plain", "12345678901", false},
 		{"too-long-73-with-space", " " + strings.Repeat("a", 72), false},
@@ -920,5 +929,126 @@ func TestPasswordWhitespaceParityWebAndCLI(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestLoginConcurrentWithCredentialChange(t *testing.T) {
+	fixture(t)
+	local = true
+	if err := resetAdminCLI("admin", []byte("initial-password-123")); err != nil {
+		t.Fatal(err)
+	}
+	h := routes()
+
+	post := func(op, body, ip string, cookie *http.Cookie) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/"+op, strings.NewReader(body))
+		req.RemoteAddr = ip + ":54321"
+		req.Header.Set("X-Navie", "1")
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+
+	loginAs := func(user, pwd, ip string) *http.Cookie {
+		t.Helper()
+		b, _ := json.Marshal(map[string]string{"Username": user, "Password": pwd})
+		w := post("login", string(b), ip, nil)
+		if w.Code != 200 || len(w.Result().Cookies()) != 1 {
+			t.Fatalf("login(%q) failed: %d %s", user, w.Code, w.Body.String())
+		}
+		return w.Result().Cookies()[0]
+	}
+
+	// Order 1: Old login completes FIRST, then another session changes password -> old login session becomes invalid.
+	oldLoginCookie := loginAs("admin", "initial-password-123", "192.0.2.70")
+	adminCookie := loginAs("admin", "initial-password-123", "192.0.2.71")
+
+	wChange1 := post("credentials", `{"Current":"initial-password-123","Next":"new-password-orderA-1"}`, "192.0.2.71", adminCookie)
+	if wChange1.Code != 200 || len(wChange1.Result().Cookies()) != 1 {
+		t.Fatalf("order 1 password change failed: %d %s", wChange1.Code, wChange1.Body.String())
+	}
+	rotatedCookie1 := wChange1.Result().Cookies()[0]
+	if w := post("state", "", "192.0.2.70", oldLoginCookie); w.Code != 401 {
+		t.Fatalf("earlier login session must be invalidated after password change, got %d", w.Code)
+	}
+	if w := post("state", "", "192.0.2.71", rotatedCookie1); w.Code != 200 {
+		t.Fatalf("rotated session from password change must work, got %d", w.Code)
+	}
+	_ = loginAs("admin", "new-password-orderA-1", "192.0.2.72")
+
+	// Order 2: Old login starts BEFORE password change (passes bcrypt on old hash),
+	// pauses right before session issuance while password change commits, then resumes -> MUST be rejected.
+	paused := make(chan struct{})
+	resume := make(chan struct{})
+	beforeLoginIssue = func() {
+		close(paused)
+		<-resume
+	}
+	staleLoginDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		staleLoginDone <- post("login", `{"Username":"admin","Password":"new-password-orderA-1"}`, "192.0.2.73", nil)
+	}()
+
+	<-paused // Guaranteed: stale login read old snapshot and passed bcrypt against old hash.
+	beforeLoginIssue = nil
+
+	wChange2 := post("credentials", `{"Current":"new-password-orderA-1","Next":"new-password-orderB-2"}`, "192.0.2.71", rotatedCookie1)
+	if wChange2.Code != 200 || len(wChange2.Result().Cookies()) != 1 {
+		close(resume)
+		t.Fatalf("order 2 password change failed: %d %s", wChange2.Code, wChange2.Body.String())
+	}
+	rotatedCookie2 := wChange2.Result().Cookies()[0]
+	close(resume)
+
+	wStale := <-staleLoginDone
+	if wStale.Code != 409 {
+		t.Fatalf("stale in-flight login must fail with 409 after password change, got %d %s", wStale.Code, wStale.Body.String())
+	}
+	if len(wStale.Result().Cookies()) != 0 {
+		t.Fatalf("stale in-flight login must NOT issue any session cookie: %+v", wStale.Result().Cookies())
+	}
+	// Winning password change session and fresh login with new password both work.
+	if w := post("state", "", "192.0.2.71", rotatedCookie2); w.Code != 200 {
+		t.Fatalf("winning password change session must remain valid: %d", w.Code)
+	}
+	freshNewCookie := loginAs("admin", "new-password-orderB-2", "192.0.2.74")
+	if w := post("state", "", "192.0.2.74", freshNewCookie); w.Code != 200 {
+		t.Fatalf("fresh login with new password failed state check: %d", w.Code)
+	}
+
+	// Order 3: In-flight login without 2FA vs concurrent 2FA activation -> MUST be rejected (cannot bypass new 2FA).
+	paused3 := make(chan struct{})
+	resume3 := make(chan struct{})
+	beforeLoginIssue = func() {
+		close(paused3)
+		<-resume3
+	}
+	pre2FALoginDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		pre2FALoginDone <- post("login", `{"Username":"admin","Password":"new-password-orderB-2"}`, "192.0.2.75", nil)
+	}()
+	<-paused3
+	beforeLoginIssue = nil
+
+	sw := post("totp/setup", "{}", "192.0.2.71", rotatedCookie2)
+	if sw.Code != 200 {
+		close(resume3)
+		t.Fatalf("totp/setup failed: %d %s", sw.Code, sw.Body.String())
+	}
+	var setup struct{ Secret string }
+	_ = json.Unmarshal(sw.Body.Bytes(), &setup)
+	code, _ := totpCodeAt(setup.Secret, time.Now().Unix()/30)
+	if ew := post("totp/enable", `{"Code":"`+code+`"}`, "192.0.2.71", rotatedCookie2); ew.Code != 200 {
+		close(resume3)
+		t.Fatalf("totp/enable failed: %d %s", ew.Code, ew.Body.String())
+	}
+	close(resume3)
+
+	wPre2FA := <-pre2FALoginDone
+	if wPre2FA.Code != 409 || len(wPre2FA.Result().Cookies()) != 0 {
+		t.Fatalf("pre-2FA in-flight login must fail with 409 and no cookie, got %d cookies=%d", wPre2FA.Code, len(wPre2FA.Result().Cookies()))
 	}
 }

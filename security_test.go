@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -738,5 +739,149 @@ func TestProcUDPListeningAndQUICRender(t *testing.T) {
 	c.QUIC = false
 	if s := string(render(c, "abc")); !strings.Contains(s, "servers :443 {\n  protocols h1 h2\n }") {
 		t.Fatalf("expected h1 h2 in Caddyfile: %s", s)
+	}
+}
+
+func TestTOTPRebindProtectionAndSessionIsolation(t *testing.T) {
+	fixture(t)
+	local = true
+	if err := resetAdminCLI("admin", []byte("totp-guard-password-1")); err != nil {
+		t.Fatal(err)
+	}
+	h := routes()
+
+	call := func(op, body, ip string, cookie *http.Cookie) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/"+op, strings.NewReader(body))
+		req.RemoteAddr = ip + ":54321"
+		req.Header.Set("X-Navie", "1")
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+
+	loginCookie := func(ip string) *http.Cookie {
+		t.Helper()
+		w := call("login", `{"Username":"admin","Password":"totp-guard-password-1"}`, ip, nil)
+		if w.Code != 200 || len(w.Result().Cookies()) != 1 {
+			t.Fatalf("login failed: %d %s", w.Code, w.Body.String())
+		}
+		return w.Result().Cookies()[0]
+	}
+
+	cA := loginCookie("192.0.2.80")
+	cB := loginCookie("192.0.2.81")
+
+	// 1) Two sessions starting setup concurrently get isolated pending secrets.
+	wSetupA := call("totp/setup", "{}", "192.0.2.80", cA)
+	wSetupB := call("totp/setup", "{}", "192.0.2.81", cB)
+	if wSetupA.Code != 200 || wSetupB.Code != 200 {
+		t.Fatalf("setups failed: A=%d B=%d", wSetupA.Code, wSetupB.Code)
+	}
+	var sA, sB struct{ Secret string }
+	_ = json.Unmarshal(wSetupA.Body.Bytes(), &sA)
+	_ = json.Unmarshal(wSetupB.Body.Bytes(), &sB)
+	if sA.Secret == "" || sB.Secret == "" || sA.Secret == sB.Secret {
+		t.Fatalf("expected distinct per-session secrets, got A=%q B=%q", sA.Secret, sB.Secret)
+	}
+
+	// Session A cannot confirm using Session B's secret code.
+	codeA, _ := totpCodeAt(sA.Secret, time.Now().Unix()/30)
+	codeB, _ := totpCodeAt(sB.Secret, time.Now().Unix()/30)
+	if codeA != codeB {
+		if w := call("totp/enable", `{"Code":"`+codeB+`"}`, "192.0.2.80", cA); w.Code != 400 {
+			t.Fatalf("session A accepted session B code: %d", w.Code)
+		}
+	}
+
+	// Expired pending setup for Session B fails without affecting Session A's pending setup.
+	pendingMu.Lock()
+	eB := pendingTOTPs[cB.Value]
+	eB.expires = time.Now().Add(-time.Minute)
+	pendingTOTPs[cB.Value] = eB
+	pendingMu.Unlock()
+	if w := call("totp/enable", `{"Code":"`+codeB+`"}`, "192.0.2.81", cB); w.Code != 400 {
+		t.Fatalf("expired setup should fail: %d", w.Code)
+	}
+	// Re-create valid pending setup for Session B so we can race parallel first-time bindings.
+	wSetupB2 := call("totp/setup", "{}", "192.0.2.81", cB)
+	if wSetupB2.Code != 200 {
+		t.Fatalf("setup B2 failed: %d", wSetupB2.Code)
+	}
+	_ = json.Unmarshal(wSetupB2.Body.Bytes(), &sB)
+	codeB, _ = totpCodeAt(sB.Secret, time.Now().Unix()/30)
+
+	// 2) Parallel first-time binding race: exactly ONE succeeds (200) and ONE conflicts (409).
+	var wg sync.WaitGroup
+	wg.Add(2)
+	release := make(chan struct{})
+	beforeTOTPCommit = func() {
+		wg.Done()
+		<-release
+	}
+	type res struct {
+		name   string
+		secret string
+		rec    *httptest.ResponseRecorder
+	}
+	ch := make(chan res, 2)
+	go func() { ch <- res{"A", sA.Secret, call("totp/enable", `{"Code":"`+codeA+`"}`, "192.0.2.80", cA)} }()
+	go func() { ch <- res{"B", sB.Secret, call("totp/enable", `{"Code":"`+codeB+`"}`, "192.0.2.81", cB)} }()
+	wg.Wait()
+	close(release)
+	r1, r2 := <-ch, <-ch
+	beforeTOTPCommit = nil
+
+	var winner, loser res
+	switch {
+	case r1.rec.Code == 200 && r2.rec.Code == 409:
+		winner, loser = r1, r2
+	case r2.rec.Code == 200 && r1.rec.Code == 409:
+		winner, loser = r2, r1
+	default:
+		t.Fatalf("expected exactly one 200 and one 409 for parallel TOTP bind, got %s=%d(%s) %s=%d(%s)",
+			r1.name, r1.rec.Code, r1.rec.Body.String(), r2.name, r2.rec.Code, r2.rec.Body.String())
+	}
+	_ = loser
+
+	// 3) Once enabled, regular setup & enable from ANY existing session MUST be rejected (409),
+	// and the winning authenticator secret MUST remain intact and usable.
+	if w := call("totp/setup", "{}", "192.0.2.80", cA); w.Code != 409 {
+		t.Fatalf("re-running totp/setup while enabled must return 409, got %d %s", w.Code, w.Body.String())
+	}
+	if w := call("totp/setup", "{}", "192.0.2.81", cB); w.Code != 409 {
+		t.Fatalf("re-running totp/setup from sibling session must return 409, got %d %s", w.Code, w.Body.String())
+	}
+	// Injecting a rogue pending entry still cannot overwrite enabled 2FA on totp/enable.
+	rogueSecret := generateTOTPSecret()
+	rogueCode, _ := totpCodeAt(rogueSecret, time.Now().Unix()/30)
+	pendingMu.Lock()
+	pendingTOTPs[cB.Value] = pendingTOTPEntry{secret: rogueSecret, expires: time.Now().Add(5 * time.Minute)}
+	pendingMu.Unlock()
+	if w := call("totp/enable", `{"Code":"`+rogueCode+`"}`, "192.0.2.81", cB); w.Code != 409 {
+		t.Fatalf("re-enabling TOTP while already enabled must return 409, got %d %s", w.Code, w.Body.String())
+	}
+
+	// Verify active secret is unchanged and still authenticates fresh logins.
+	st, err := loadTOTP()
+	if err != nil || !st.Enabled || st.Secret != winner.secret {
+		t.Fatalf("active TOTP mutated: got %+v want secret %q", st, winner.secret)
+	}
+	winCode, _ := totpCodeAt(winner.secret, time.Now().Unix()/30)
+	if w := call("login", `{"Username":"admin","Password":"totp-guard-password-1","Code":"`+winCode+`"}`, "192.0.2.82", nil); w.Code != 200 {
+		t.Fatalf("original authenticator should still work: %d %s", w.Code, w.Body.String())
+	}
+
+	// Disabling requires valid password + existing TOTP code; afterwards fresh binding works again.
+	if w := call("totp/disable", `{"Password":"wrong-password","Code":"`+winCode+`"}`, "192.0.2.80", cA); w.Code != 400 {
+		t.Fatalf("disable with wrong password should fail: %d", w.Code)
+	}
+	if w := call("totp/disable", `{"Password":"totp-guard-password-1","Code":"`+winCode+`"}`, "192.0.2.80", cA); w.Code != 200 {
+		t.Fatalf("valid disable failed: %d %s", w.Code, w.Body.String())
+	}
+	if w := call("totp/setup", "{}", "192.0.2.80", cA); w.Code != 200 {
+		t.Fatalf("setup after disable should succeed: %d %s", w.Code, w.Body.String())
 	}
 }

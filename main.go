@@ -33,18 +33,25 @@ var web embed.FS
 //go:embed VERSION
 var panelVersion string
 
+type sessionRecord struct {
+	expires time.Time
+	ver     string
+}
+
 var db *sql.DB
 var started = time.Now()
 var lock sync.Mutex
 var auth sync.Mutex
-var sessions = map[string]time.Time{}
+var sessions = map[string]sessionRecord{}
 var attempts = map[string]*attemptBucket{}
 var lastMu sync.Mutex
 var last string
 var taskMu sync.Mutex
 var currentJob *TaskStatus
 var credMu sync.Mutex
+var cachedCredVer string
 var beforeCredentialsCommit func()
+var beforeLoginIssue func()
 var local bool
 
 const defaultAdminUser = "admin"
@@ -86,14 +93,32 @@ func validateAdminPassword(p string) error {
 }
 
 type adminSnapshot struct {
-	user string
-	hash string
-	ver  string
+	user        string
+	hash        string
+	ver         string
+	totpEnabled bool
+	totpSecret  string
 }
 
-func readAdminSnapshot() (adminSnapshot, error) {
+func loadCredVer() error {
+	v, err := get("admin_ver")
+	if err != nil {
+		return err
+	}
 	credMu.Lock()
-	defer credMu.Unlock()
+	cachedCredVer = v
+	credMu.Unlock()
+	return nil
+}
+
+func currentCredVer() string {
+	credMu.Lock()
+	v := cachedCredVer
+	credMu.Unlock()
+	return v
+}
+
+func readAdminSnapshotLocked() (adminSnapshot, error) {
 	u, _, err := adminUsername()
 	if err != nil {
 		return adminSnapshot{}, err
@@ -106,7 +131,23 @@ func readAdminSnapshot() (adminSnapshot, error) {
 	if err != nil {
 		return adminSnapshot{}, err
 	}
-	return adminSnapshot{user: u, hash: h, ver: v}, nil
+	totpSt, err := loadTOTP()
+	if err != nil {
+		return adminSnapshot{}, err
+	}
+	return adminSnapshot{
+		user:        u,
+		hash:        h,
+		ver:         v,
+		totpEnabled: totpSt.Enabled,
+		totpSecret:  totpSt.Secret,
+	}, nil
+}
+
+func readAdminSnapshot() (adminSnapshot, error) {
+	credMu.Lock()
+	defer credMu.Unlock()
+	return readAdminSnapshotLocked()
 }
 
 func resetAdminCLI(nextUser string, rawInput []byte) error {
@@ -145,15 +186,17 @@ func resetAdminCLI(nextUser string, rawInput []byte) error {
 			}
 		}
 	}
+	nextVer := token()[:16]
 	if _, err := tx.Exec("INSERT OR REPLACE INTO kv VALUES('admin',?)", string(hash)); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("INSERT OR REPLACE INTO kv VALUES('admin_ver',?)", token()[:16]); err != nil {
+	if _, err := tx.Exec("INSERT OR REPLACE INTO kv VALUES('admin_ver',?)", nextVer); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	cachedCredVer = nextVer
 	if nextUser != "" {
 		recordAudit("local-cli", "credentials", true, "终端重置管理员用户名("+nextUser+")与口令")
 	} else {
@@ -174,15 +217,17 @@ func resetAdminUserCLI(rawUser string) (string, error) {
 		return "", err
 	}
 	defer tx.Rollback()
+	nextVer := token()[:16]
 	if _, err := tx.Exec("INSERT OR REPLACE INTO kv VALUES('admin_user',?)", u); err != nil {
 		return "", err
 	}
-	if _, err := tx.Exec("INSERT OR REPLACE INTO kv VALUES('admin_ver',?)", token()[:16]); err != nil {
+	if _, err := tx.Exec("INSERT OR REPLACE INTO kv VALUES('admin_ver',?)", nextVer); err != nil {
 		return "", err
 	}
 	if err := tx.Commit(); err != nil {
 		return "", err
 	}
+	cachedCredVer = nextVer
 	recordAudit("local-cli", "credentials", true, "终端修改管理员用户名为 "+u)
 	return u, nil
 }
@@ -305,6 +350,9 @@ func openDB() error {
 	}
 	for _, f := range []string{"panel.db", "panel.db-wal", "panel.db-shm"} {
 		_ = os.Chmod(f, 0600)
+	}
+	if err := loadCredVer(); err != nil {
+		return err
 	}
 	return loadPanelPath()
 }
@@ -456,19 +504,19 @@ func setSessionCookie(w http.ResponseWriter, r *http.Request, id string) {
 	http.SetCookie(w, &http.Cookie{Name: "navie", Value: id, Path: cookiePath, Secure: secure, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 }
 
-func issueSession(w http.ResponseWriter, r *http.Request) string {
+func issueSession(w http.ResponseWriter, r *http.Request, ver string) string {
 	now := time.Now()
-	for k, t := range sessions {
-		if now.After(t) {
+	for k, rec := range sessions {
+		if now.After(rec.expires) {
 			delete(sessions, k)
 		}
 	}
 	for len(sessions) >= 100 {
 		var oldestKey string
 		var oldestTime time.Time
-		for k, t := range sessions {
-			if oldestKey == "" || t.Before(oldestTime) {
-				oldestKey, oldestTime = k, t
+		for k, rec := range sessions {
+			if oldestKey == "" || rec.expires.Before(oldestTime) {
+				oldestKey, oldestTime = k, rec.expires
 			}
 		}
 		if oldestKey == "" {
@@ -477,7 +525,7 @@ func issueSession(w http.ResponseWriter, r *http.Request) string {
 		delete(sessions, oldestKey)
 	}
 	id := token()
-	sessions[id] = now.Add(8 * time.Hour)
+	sessions[id] = sessionRecord{expires: now.Add(8 * time.Hour), ver: ver}
 	setSessionCookie(w, r, id)
 	return id
 }
@@ -537,24 +585,40 @@ func login(w http.ResponseWriter, r *http.Request) (any, error) {
 	if !valid {
 		return nil, recordFailure("用户名或口令错误")
 	}
-	totpSt, err := loadTOTP()
-	if err != nil {
-		return nil, errors.New("读取两步验证状态失败")
-	}
-	if totpSt.Enabled {
+	if snap.totpEnabled {
 		if strings.TrimSpace(in.Code) == "" {
 			return map[string]any{"needTotp": true}, nil
 		}
-		if !verifyTOTP(totpSt.Secret, in.Code, time.Now()) {
+		if !verifyTOTP(snap.totpSecret, in.Code, time.Now()) {
 			return nil, recordFailure("两步验证码错误")
 		}
 	}
 
+	if hook := beforeLoginIssue; hook != nil {
+		hook()
+	}
+
+	// Re-verify auth state under credMu right before issuing a session so a concurrent
+	// password/username change or 2FA activation cannot be bypassed by an in-flight login.
+	credMu.Lock()
+	live, err := readAdminSnapshotLocked()
+	if err != nil {
+		credMu.Unlock()
+		return nil, errors.New("读取管理员凭据失败")
+	}
+	if live.ver != snap.ver || live.hash != snap.hash || live.user != snap.user ||
+		live.totpEnabled != snap.totpEnabled || live.totpSecret != snap.totpSecret {
+		credMu.Unlock()
+		recordAudit(key, "login", false, "登录期间管理员凭据或两步验证状态已变更")
+		return nil, errCredentialConflict
+	}
 	auth.Lock()
 	delete(attempts, key)
-	issueSession(w, r)
+	issueSession(w, r, live.ver)
 	auth.Unlock()
-	if totpSt.Enabled {
+	credMu.Unlock()
+
+	if snap.totpEnabled {
 		recordAudit(key, "login", true, "用户 "+wantUser+" 口令 + 2FA 登录成功")
 	} else {
 		recordAudit(key, "login", true, "用户 "+wantUser+" 登录成功")
@@ -661,7 +725,8 @@ func updateCredentials(w http.ResponseWriter, r *http.Request, requirePassword b
 			return nil, err
 		}
 	}
-	if _, err := tx.Exec("INSERT OR REPLACE INTO kv VALUES('admin_ver',?)", token()[:16]); err != nil {
+	nextVer := token()[:16]
+	if _, err := tx.Exec("INSERT OR REPLACE INTO kv VALUES('admin_ver',?)", nextVer); err != nil {
 		credMu.Unlock()
 		return nil, err
 	}
@@ -669,17 +734,19 @@ func updateCredentials(w http.ResponseWriter, r *http.Request, requirePassword b
 		credMu.Unlock()
 		return nil, err
 	}
+	cachedCredVer = nextVer
 
 	finalUser := snap.user
 	if userChanged {
 		finalUser = nextUser
 	}
-	// Rotate sessions under credMu so a concurrent conflicting request can never
-	// revoke or race with the winning request's newly issued session.
+	// Rotate sessions under credMu so a concurrent conflicting request or in-flight login
+	// can never revoke or outlive the winning request's newly issued session.
 	auth.Lock()
 	clear(sessions)
-	issueSession(w, r)
+	issueSession(w, r, nextVer)
 	auth.Unlock()
+	clearPendingTOTPs("")
 	credMu.Unlock()
 
 	var summary string
@@ -928,18 +995,25 @@ func routes() http.Handler {
 		} else {
 			c, e := r.Cookie("navie")
 			var sid string
+			curVer := currentCredVer()
 			auth.Lock()
-			ok := e == nil && time.Now().Before(sessions[c.Value])
-			if ok {
-				sid = c.Value
-				if op == "logout" {
-					delete(sessions, c.Value)
+			var ok bool
+			if e == nil {
+				if rec, exists := sessions[c.Value]; exists && time.Now().Before(rec.expires) && rec.ver == curVer {
+					ok = true
+					sid = c.Value
+					if op == "logout" {
+						delete(sessions, c.Value)
+					}
 				}
 			}
 			auth.Unlock()
 			if !ok {
 				http.Error(w, "请重新登录", 401)
 				return
+			}
+			if op == "logout" {
+				clearPendingTOTPs(sid)
 			}
 			switch op {
 			case "logout":
@@ -962,7 +1036,7 @@ func routes() http.Handler {
 		}
 		if err != nil {
 			err = readLimitedError(err)
-			if errors.Is(err, errTaskBusy) || errors.Is(err, errEditConflict) || errors.Is(err, errCredentialConflict) {
+			if errors.Is(err, errTaskBusy) || errors.Is(err, errEditConflict) || errors.Is(err, errCredentialConflict) || errors.Is(err, errTOTPAlreadyEnabled) {
 				http.Error(w, err.Error(), 409)
 				return
 			}
@@ -1082,13 +1156,13 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 		return map[string]string{"panelPath": norm}, nil
 	case "totp/setup":
 		u, _, _ := adminUsername()
-		return setupTOTP(u, r.Host)
+		return setupTOTP(sid, u, r.Host)
 	case "totp/enable":
 		var in struct{ Code string }
 		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in); err != nil {
 			return nil, errors.New("参数格式无效")
 		}
-		if err := enableTOTP(in.Code); err != nil {
+		if err := enableTOTP(sid, in.Code); err != nil {
 			recordAudit(ip, "totp", false, "启用两步验证失败")
 			return nil, err
 		}
@@ -1099,20 +1173,8 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in); err != nil {
 			return nil, errors.New("参数格式无效")
 		}
-		adminHash, err := get("admin")
-		if err != nil || bcrypt.CompareHashAndPassword([]byte(adminHash), []byte(in.Password)) != nil {
-			recordAudit(ip, "totp", false, "关闭两步验证口令错误")
-			return nil, errors.New("当前口令错误")
-		}
-		totpSt, err := loadTOTP()
-		if err != nil || !totpSt.Enabled {
-			return nil, errors.New("尚未启用两步验证")
-		}
-		if !verifyTOTP(totpSt.Secret, in.Code, time.Now()) {
-			recordAudit(ip, "totp", false, "关闭两步验证动态码错误")
-			return nil, errors.New("6 位动态验证码不正确")
-		}
-		if err := saveTOTP(totpState{Enabled: false}); err != nil {
+		if err := disableTOTP(in.Password, in.Code); err != nil {
+			recordAudit(ip, "totp", false, "关闭两步验证失败："+err.Error())
 			return nil, err
 		}
 		recordAudit(ip, "totp", true, "已关闭两步验证")

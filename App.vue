@@ -2414,7 +2414,7 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                   </div>
                 </label>
                 <label>
-                  新登录密码 · 12–72 位（留空仅修改用户名）
+                  新登录密码 · 12–72 字节（留空仅修改用户名）
                   <input
                     :type="credPwdShown ? 'text' : 'password'"
                     autocomplete="new-password"
