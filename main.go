@@ -44,6 +44,7 @@ var taskMu sync.Mutex
 var currentJob *TaskStatus
 var local bool
 
+var errEditConflict = errors.New("配置或草稿已变更，请刷新后重新编辑")
 var errTaskBusy = errors.New("已有后台任务正在执行，请等待完成")
 
 type attemptBucket struct {
@@ -142,6 +143,7 @@ func openDB() error {
 		"PRAGMA busy_timeout=5000",
 		"PRAGMA journal_mode=WAL",
 		"PRAGMA synchronous=NORMAL",
+		"CREATE TABLE IF NOT EXISTS subscriptions(account_id TEXT PRIMARY KEY,token TEXT UNIQUE NOT NULL)",
 		"CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY,v TEXT NOT NULL)",
 	} {
 		if _, e = db.Exec(stmt); e != nil {
@@ -240,23 +242,12 @@ func clientKey(r *http.Request) string {
 	// the peer socket is loopback, and NAVIE_TRUST_PROXY=1 is explicitly enabled.
 	if local && os.Getenv("NAVIE_TRUST_PROXY") == "1" {
 		if ip := net.ParseIP(peer); ip != nil && ip.IsLoopback() {
-			if cfIP := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cfIP != "" {
-				if addr, err := netip.ParseAddr(cfIP); err == nil && !addr.IsLoopback() {
-					return addr.String()
-				}
-			}
-			if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-				parts := strings.Split(xff, ",")
-				for i := len(parts) - 1; i >= 0; i-- {
-					cand := strings.TrimSpace(parts[i])
-					if addr, err := netip.ParseAddr(cand); err == nil && !addr.IsLoopback() {
-						return addr.String()
-					}
-				}
-			}
-			if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-				if addr, err := netip.ParseAddr(xri); err == nil {
-					return addr.String()
+			// The trusted proxy must overwrite XFF or append its actual peer.
+			values := r.Header.Values("X-Forwarded-For")
+			if len(values) > 0 {
+				hops := strings.Split(values[len(values)-1], ",")
+				if addr, err := netip.ParseAddr(strings.TrimSpace(hops[len(hops)-1])); err == nil {
+					return addr.Unmap().String()
 				}
 			}
 		}
@@ -609,6 +600,10 @@ func routes() http.Handler {
 			http.Error(w, "Host 未获允许。请检查面板访问地址或反向代理的 Host 设置。", http.StatusForbidden)
 			return
 		}
+		if strings.HasPrefix(r.URL.Path, subscriptionPrefix) {
+			serveSubscription(w, r)
+			return
+		}
 		if prefix := getPanelPath(); prefix != "" {
 			trimmed := strings.TrimSuffix(prefix, "/")
 			if r.URL.Path == trimmed {
@@ -660,7 +655,7 @@ func routes() http.Handler {
 			case "logout":
 				recordAudit(clientKey(r), "logout", true, "退出登录")
 			case "state", "task", "releases", "export", "password", "dns", "install",
-				"audit", "backup", "settings/path", "totp/setup", "totp/enable", "totp/disable", "draft/discard":
+				"audit", "backup", "totp/setup", "totp/enable", "totp/disable":
 				result, err = action(op, sid, w, r)
 				if op == "password" || op == "settings/path" || op == "totp/enable" || op == "totp/disable" || op == "backup" || op == "draft/discard" {
 					setLast(op, err)
@@ -677,7 +672,7 @@ func routes() http.Handler {
 		}
 		if err != nil {
 			err = readLimitedError(err)
-			if errors.Is(err, errTaskBusy) {
+			if errors.Is(err, errTaskBusy) || errors.Is(err, errEditConflict) {
 				http.Error(w, err.Error(), 409)
 				return
 			}
@@ -692,16 +687,23 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 	ip := clientKey(r)
 	switch op {
 	case "state":
+		// Pair the editor payload and revision from the same configuration snapshot.
+		lock.Lock()
 		c, err := current()
+		d, draftErr := loadDraft()
+		rev, revErr := revision()
+		lock.Unlock()
 		if err != nil {
 			return nil, err
+		}
+		if draftErr != nil {
+			return nil, draftErr
+		}
+		if revErr != nil {
+			return nil, revErr
 		}
 		for i := range c.Accounts {
 			c.Accounts[i].Password = ""
-		}
-		rev, err := revision()
-		if err != nil {
-			return nil, err
 		}
 		ver, err := get("version")
 		if err != nil {
@@ -710,7 +712,7 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 		totpSt, _ := loadTOTP()
 		var draftCfg any
 		var draftNotes []string
-		if d, derr := loadDraft(); derr == nil && d != nil {
+		if d != nil {
 			dc := d.Config
 			dc.Accounts = append([]Account(nil), dc.Accounts...)
 			for i := range dc.Accounts {
@@ -740,7 +742,20 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 			"totpEnabled":  totpSt.Enabled,
 			"task":         getTask(),
 		}, nil
+	case "subscription/get", "subscription/reset":
+		return subscriptionPath(r.URL.Query().Get("id"), op == "subscription/reset")
 	case "draft/discard":
+		var input struct{ Revision string }
+		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+			return nil, err
+		}
+		v, err := revision()
+		if err != nil {
+			return nil, err
+		}
+		if input.Revision != v {
+			return nil, errEditConflict
+		}
 		if err := clearDraft(); err != nil {
 			return nil, err
 		}
@@ -833,7 +848,7 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 			return nil, err
 		}
 		if p.Revision != rev {
-			return nil, errors.New("配置已变更，请刷新")
+			return nil, errEditConflict
 		}
 		oldCfg, err := current()
 		if err != nil {
@@ -841,6 +856,15 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 		}
 		if p.Config.Accounts == nil {
 			p.Config.Accounts = []Account{}
+		}
+		draft, err := loadDraft()
+		if err != nil {
+			return nil, err
+		}
+		var nextPath *string
+		if draft != nil {
+			oldCfg = draft.Config
+			nextPath = draft.PanelPath
 		}
 		oldByID := map[string]string{}
 		oldByName := map[string]string{}
@@ -850,19 +874,9 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 			}
 			oldByName[old.Name] = old.Password
 		}
-		if d, derr := loadDraft(); derr == nil && d != nil {
-			for _, da := range d.Config.Accounts {
-				if da.ID != "" && da.Password != "" {
-					oldByID[da.ID] = da.Password
-				}
-				if da.Password != "" {
-					oldByName[da.Name] = da.Password
-				}
-			}
-		}
 		for i, a := range p.Config.Accounts {
 			if a.Password == "" {
-				if a.ID != "" && oldByID[a.ID] != "" {
+				if a.ID != "" {
 					p.Config.Accounts[i].Password = oldByID[a.ID]
 				} else if oldByName[a.Name] != "" {
 					p.Config.Accounts[i].Password = oldByName[a.Name]
@@ -872,9 +886,13 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 				p.Config.Accounts[i].ID = token()[:16]
 			}
 		}
-		warn, err := apply(p.Config)
+		warn, err := applyWithPath(p.Config, nextPath)
 		if err != nil {
 			return nil, err
+		}
+		if nextPath != nil {
+			setSessionCookie(w, r, sid)
+			return map[string]any{"ok": true, "panelPath": *nextPath, "warning": warn}, nil
 		}
 		if warn != "" {
 			return map[string]any{"ok": true, "warning": warn}, nil
@@ -947,7 +965,11 @@ func revision() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return digest([]byte(data)), nil
+	draft, err := get("draft")
+	if err != nil {
+		return "", err
+	}
+	return digest([]byte(data + "\x00" + draft)), nil
 }
 
 func exists(p string) bool { _, e := os.Stat(filepath.Clean(p)); return e == nil }

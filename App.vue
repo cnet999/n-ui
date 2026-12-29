@@ -179,6 +179,9 @@ const currentPwd = ref(""),
   backupInput = ref<HTMLInputElement>(),
   audits = ref<AuditEntry[]>([]);
 
+const editorRevision = ref('');
+const editorBaseline = ref('');
+const subscription = ref<{id: string; url: string} | null>(null);
 const exportBox = ref<ExportData | null>(null);
 
 const provider = ref("cf"),
@@ -235,7 +238,8 @@ const dirty = computed(
   () =>
     state.value &&
     (!!state.value.draft ||
-      JSON.stringify(c.value) !== JSON.stringify(state.value.config)),
+      JSON.stringify(c.value) !== editorBaseline.value ||
+      c.value.Accounts?.some((a: User) => !a.ID)),
 );
 const active = (a: User) =>
   a.Enabled && (!a.Expires || Date.parse(a.Expires) > Date.now());
@@ -372,8 +376,11 @@ async function syncMeta() {
 async function load() {
   await syncMeta();
   const src = state.value.draft || state.value.config;
+  editorRevision.value = state.value.revision;
+  subscription.value = null;
   c.value = structuredClone(JSON.parse(JSON.stringify(src)));
   if (!Array.isArray(c.value.Accounts)) c.value.Accounts = [];
+  editorBaseline.value = JSON.stringify(c.value);
   if (page.value === 5) {
     await loadAudit();
   }
@@ -384,7 +391,7 @@ function discardDraft() {
   job(
     "放弃草稿",
     async () => {
-      await api("draft/discard");
+      await api("draft/discard", {Revision: editorRevision.value});
       await load();
     },
     "已放弃草稿，当前线上配置未受影响",
@@ -489,8 +496,7 @@ function savePanelPath() {
   }
   if (
     target !== location.pathname &&
-    dirty.value &&
-    !state.value?.draft &&
+    JSON.stringify(c.value) !== editorBaseline.value &&
     !confirm("切换面板路径将刷新页面，未保存的代理配置修改将会丢失，是否继续？")
   ) {
     return;
@@ -612,9 +618,13 @@ function apply() {
     async () => {
       const res = await api("apply", {
         Config: c.value,
-        Revision: state.value.revision,
+        Revision: editorRevision.value,
       });
       exportBox.value = null;
+      if (res && typeof res === "object" && "panelPath" in res && (res.panelPath || "/") !== location.pathname) {
+        location.assign(res.panelPath || "/");
+        return;
+      }
       await load();
       if (res && typeof res === "object" && res.warning) {
         return res.warning;
@@ -653,6 +663,30 @@ async function copyText(text: string, label = "已复制") {
     failed.value = true;
     notice.value = "复制失败，请手动选中复制";
   }
+}
+
+function manageSubscription(a: User, rotate = false) {
+  if (!a.ID) return;
+  let origin = location.origin;
+  if (location.protocol !== 'https:' || ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)) {
+    const external = prompt('请输入客户端可以访问的面板 HTTPS 地址（含外部端口）', '');
+    if (!external) return;
+    try {
+      const parsed = new URL(external);
+      if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) throw new Error();
+      origin = parsed.origin;
+    } catch {
+      failed.value = true;
+      notice.value = '请输入完整 HTTPS 地址，例如 https://panel.example.org:8888';
+      return;
+    }
+  }
+  if (rotate && !confirm('重置此账号的订阅链接？旧链接会立即失效，已下载的节点仍使用当前账号口令。')) return;
+  job(rotate ? '重置订阅链接' : '复制 Clash 订阅', async () => {
+    const path = await api('subscription/' + (rotate ? 'reset' : 'get') + '?id=' + encodeURIComponent(a.ID!));
+    subscription.value = {id:a.ID!, url:new URL(path, origin).href};
+    await copyText(subscription.value.url, rotate ? '已重置并复制新订阅链接' : '已复制 Clash 订阅链接');
+  });
 }
 
 function openExport(a: User, proto: "https" | "quic" = "https") {
@@ -1382,7 +1416,11 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                 <div class="row">
                   <button
                     type="button"
-                    :disabled="dirty || !active(a)"
+                    :disabled="dirty || !a.ID || !active(a)"
+                    @click="manageSubscription(a)"
+                    :title="a.ID ? '复制此账号的订阅地址' : '请先保存账号'"
+                  ><Copy aria-hidden="true" />复制 Clash 订阅</button>
+                  <button type="button" :disabled="dirty || !active(a)"
                     @click="openExport(a, 'https')"
                   >
                     <QrCode aria-hidden="true" />分享 / 导出
@@ -1397,6 +1435,18 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                   </button>
                 </div>
               </div>
+              <button v-if="!active(a) && a.ID && !dirty" type="button" @click="manageSubscription(a, true)">重置此账号订阅链接</button>
+              <section v-if="subscription && subscription.id === a.ID && !dirty" class="subscription-panel">
+                <label>此账号的 Clash 订阅地址
+                  <input readonly :value="subscription.url" @focus="($event.target as HTMLInputElement).select()" />
+                </label>
+                <small>在 Clash Verge Rev 的「订阅」中导入此地址。需要 Mihomo 1.19.36 或更新版本。</small>
+                <div class="row">
+                  <button type="button" @click="copyText(subscription.url, '已复制订阅链接')">复制地址</button>
+                  <button type="button" @click="manageSubscription(a, true)">重置链接</button>
+                  <button type="button" @click="subscription = null">收起</button>
+                </div>
+              </section>
               <div
                 v-if="exportBox && exportBox.accountName === a.Name"
                 class="share-box"

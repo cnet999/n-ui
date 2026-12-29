@@ -150,7 +150,7 @@ func TestSessions(t *testing.T) {
 	b2, _ := json.Marshal(c)
 	set("config", string(b2))
 	call("export?name=a&proto=quic", "", 400)
-	call("apply", "{}", 400)
+	call("apply", "{}", 409)
 	call("logout", "", 200)
 	call("state", "", 401)
 	req := httptest.NewRequest("GET", "http://127.0.0.1:7891/", nil)

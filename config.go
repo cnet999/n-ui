@@ -143,7 +143,14 @@ func validate(c Config) error {
 		return errors.New("网站模式无效")
 	}
 	seen := map[string]bool{}
+	ids := map[string]bool{}
 	for _, a := range c.Accounts {
+		if a.ID != "" {
+			if ids[a.ID] {
+				return errors.New("账号 ID 重复，请重新导入或创建账号")
+			}
+			ids[a.ID] = true
+		}
 		if seen[a.Name] || !match("[a-zA-Z0-9_.-]{1,64}", a.Name) || !match("[a-zA-Z0-9_.~-]{12,128}", a.Password) {
 			return errors.New("账号须唯一，密码 12–128 位，只使用英文、数字及 . _ ~ -")
 		}
@@ -452,7 +459,9 @@ func isTLSPendingErr(err error) bool {
 
 const conf = "core/Caddyfile"
 
-func apply(c Config) (string, error) {
+func apply(c Config) (string, error) { return applyWithPath(c, nil) }
+
+func applyWithPath(c Config, nextPath *string) (string, error) {
 	c.Domain = strings.ToLower(strings.TrimSpace(c.Domain))
 	if e := validate(c); e != nil {
 		return "", e
@@ -508,10 +517,9 @@ func apply(c Config) (string, error) {
 	}
 	if e == nil {
 		d, _ := json.Marshal(c)
-		e = set("config", string(d))
+		e = commitConfig(d, nextPath)
 	}
 	if e == nil {
-		_ = clearDraft()
 		gcPublic(site, c.Bundle)
 		gcCerts(c)
 		return warn, nil

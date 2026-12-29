@@ -151,16 +151,16 @@ func TestTrustedProxyClientIP(t *testing.T) {
 		t.Fatalf("expected 127.0.0.1 without trust proxy, got %q", got)
 	}
 
-	// Enabled + loopback peer: prefer CF-Connecting-IP, then rightmost non-loopback XFF, then X-Real-IP.
+	// Enabled + loopback peer: use only the final XFF hop.
 	t.Setenv("NAVIE_TRUST_PROXY", "1")
-	if got := clientKey(makeReq("127.0.0.1:4000", "203.0.113.9", "1.2.3.4, 198.51.100.7", "203.0.113.6")); got != "203.0.113.9" {
-		t.Fatalf("expected CF-Connecting-IP 203.0.113.9, got %q", got)
+	if got := clientKey(makeReq("127.0.0.1:4000", "203.0.113.9", "1.2.3.4, 198.51.100.7", "203.0.113.6")); got != "198.51.100.7" {
+		t.Fatalf("expected final XFF hop, got %q", got)
 	}
 	if got := clientKey(makeReq("127.0.0.1:4000", "", "1.2.3.4, 198.51.100.7", "203.0.113.6")); got != "198.51.100.7" {
 		t.Fatalf("expected rightmost XFF 198.51.100.7, got %q", got)
 	}
-	if got := clientKey(makeReq("127.0.0.1:4000", "", "", "203.0.113.6")); got != "203.0.113.6" {
-		t.Fatalf("expected X-Real-IP 203.0.113.6, got %q", got)
+	if got := clientKey(makeReq("127.0.0.1:4000", "", "", "203.0.113.6")); got != "127.0.0.1" {
+		t.Fatalf("expected loopback without XFF, got %q", got)
 	}
 	// Non-loopback peer must STILL ignore forwarded headers even if NAVIE_TRUST_PROXY=1.
 	if got := clientKey(makeReq("192.0.2.99:4000", "203.0.113.9", "198.51.100.7", "")); got != "192.0.2.99" {
@@ -185,7 +185,7 @@ func TestTrustedProxyClientIP(t *testing.T) {
 	rB := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/login", strings.NewReader(`{"Password":"test-password"}`))
 	rB.RemoteAddr = "127.0.0.1:4000"
 	rB.Header.Set("X-Navie", "1")
-	rB.Header.Set("CF-Connecting-IP", "198.51.100.20")
+	rB.Header.Set("X-Forwarded-For", "198.51.100.20")
 	wB := httptest.NewRecorder()
 	h.ServeHTTP(wB, rB)
 	if wB.Code != 200 {

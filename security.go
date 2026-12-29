@@ -31,8 +31,9 @@ type AuditEntry struct {
 }
 
 type DraftState struct {
-	Config Config   `json:"config"`
-	Notes  []string `json:"notes,omitempty"`
+	PanelPath *string  `json:"panelPath,omitempty"`
+	Config    Config   `json:"config"`
+	Notes     []string `json:"notes,omitempty"`
 }
 
 type BackupPayload struct {
@@ -343,7 +344,14 @@ func validateDraftFields(c Config) error {
 		return errors.New("备份中的网站模式无效")
 	}
 	seen := map[string]bool{}
+	ids := map[string]bool{}
 	for _, a := range c.Accounts {
+		if a.ID != "" {
+			if ids[a.ID] {
+				return errors.New("账号 ID 重复，请重新导入或创建账号")
+			}
+			ids[a.ID] = true
+		}
 		if seen[a.Name] || !match("[a-zA-Z0-9_.-]{1,64}", a.Name) || !match("[a-zA-Z0-9_.~-]{12,128}", a.Password) {
 			return errors.New("备份中的代理账号格式无效")
 		}
@@ -410,11 +418,8 @@ func restoreBackup(r io.Reader) (map[string]any, error) {
 		}
 		// Apply live config FIRST. Only switch panel path after apply succeeds so
 		// failures never orphan the browser on an unreachable path.
-		warn, err := apply(in.Config)
+		warn, err := applyWithPath(in.Config, &normPath)
 		if err != nil {
-			return nil, err
-		}
-		if _, err := setPanelPath(normPath); err != nil {
 			return nil, err
 		}
 		if warn != "" {
@@ -428,11 +433,15 @@ func restoreBackup(r io.Reader) (map[string]any, error) {
 	}
 	// Never overwrite live kv["config"] with an incomplete backup; save to kv["draft"]
 	// so scheduler/expire() keeps the live Caddyfile and service completely untouched.
-	if err := saveDraft(&DraftState{Config: in.Config, Notes: notes}); err != nil {
+	if normPath != getPanelPath() {
+		display := normPath
+		if display == "" {
+			display = "/"
+		}
+		notes = append(notes, "应用草稿后，管理入口将切换至 "+display)
+	}
+	if err := saveDraft(&DraftState{Config: in.Config, Notes: notes, PanelPath: &normPath}); err != nil {
 		return nil, err
 	}
-	if _, err := setPanelPath(normPath); err != nil {
-		return nil, err
-	}
-	return map[string]any{"applied": false, "draft": true, "panelPath": normPath, "notes": notes}, nil
+	return map[string]any{"applied": false, "draft": true, "panelPath": getPanelPath(), "notes": notes}, nil
 }

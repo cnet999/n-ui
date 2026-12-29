@@ -1,4 +1,4 @@
-# n-ui (navie) 1.3.3
+# n-ui (navie) 1.3.4
 
 适用于启用 `systemd` 的 **Debian / Ubuntu** 服务器，支持 **AMD64** 与 **ARM64**。
 
@@ -21,7 +21,7 @@ apt-get update && apt-get install -y ca-certificates curl
 ### 2. 一键安装 / 升级
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/cnet999/n-ui/v1.3.3/deploy.sh | bash
+curl -fsSL https://raw.githubusercontent.com/cnet999/n-ui/v1.3.4/deploy.sh | bash
 ```
 
 安装脚本会自动识别架构、校验发布包 SHA-256、按需检查系统依赖（依赖已齐备时跳过 `apt-get update` 直接完成升级，且在使用 `sudo` 时保留常见代理环境变量）、创建独立隔离账号（`navie` 与 `navie-core`）、安装 `n-ui` 快捷管理菜单并注册 systemd 服务。
@@ -34,7 +34,7 @@ curl -fsSL https://raw.githubusercontent.com/cnet999/n-ui/v1.3.3/deploy.sh | bas
    * **`1` 本机监听 `127.0.0.1`（推荐）**：开箱即用支持 **SSH 隧道**、**同机 Lucky 反向代理**（无论是否开启「使用目标地址 Host 请求头」）、**Cloudflare Tunnel (`cloudflared`)** 及其他同机反代：
      * Lucky 反代或 Cloudflare Tunnel 后端直接填写 `http://127.0.0.1:7891` 即可，无需额外配置 Host 请求头或域名白名单。
      * 如需严格限制仅允许某个特定外部域名访问，可在安装向导填写反代域名或执行 `sudo navie proxy 域名[:端口] 7891`。
-     * 如需在同机 Lucky 反代或 Cloudflare Tunnel 后按真实客户端 IP（`CF-Connecting-IP` / `X-Forwarded-For`）区分登录审计与限流，请先确保反代会覆盖转发头，再运行 `sudo navie local 7891 trust`。
+     * 如需在同机 Lucky 反代或 Cloudflare Tunnel 后按真实客户端 IP（读取 `X-Forwarded-For` 最后一跳）区分登录审计与限流，请先确保反代会覆盖转发头，再运行 `sudo navie local 7891 trust`。
    * **`2` IP 直连（HTTP 明文）**：仅适合受信任的内网或隔离网络，公网请勿使用。
    * **`3` HTTPS 直连**：需提前准备与管理域名或 IP 匹配、且 `navie` 用户组可读的 PEM 证书链与私钥；证书文件更新后会自动热重载，无需重启面板。
 
@@ -160,3 +160,9 @@ sudo n-ui
 * **DNS 申请提示未找到插件**：确认已在服务器执行过 `sudo navie tools`，并核对服务商凭据权限是否包含该域名的 DNS 解析编辑权限。
 * **首次 443 自动签发提示证书仍在签发中**：请确认域名的 A/AAAA 记录已指向本机公网 IP、安全组与防火墙已放行 TCP 443（及 80），等待 10–30 秒后刷新「概览」页查看证书到期日期。
 * **查看完整日志**：执行 `sudo navie logs`，或按服务分别查看 `journalctl -u navie -u navie-core -u navie-renew -n 100 --no-pager`。
+
+## Clash 远程订阅
+
+通过客户端可访问的面板 HTTPS 入口登录，在「代理与账号」保存并启用账号，点击「复制 Clash 订阅」。在 Clash Verge Rev 的「订阅」中粘贴地址，导入并选中配置。需要支持对应出站协议的 Mihomo v1.19.36 或更新版本。每个账号默认提供 HTTPS 节点，开启 QUIC 时额外提供 QUIC 节点。客户端会校验证书，请为代理域名配置客户端信任的证书。
+
+订阅使用独立路径 /s/ 和每个账号的随机密钥。使用 Lucky 时，将该路径也转发至面板，保留外部 HTTPS 端口。将链接视为密码，避免在反代访问日志中记录订阅路径。重置链接只影响该账号的后续刷新。要停用已下载的节点，请停用账号或更换账号密码。账号停用、到期或删除后，原链接无法拉取配置。链接密钥不随配置 JSON 备份导出。

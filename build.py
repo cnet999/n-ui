@@ -5,6 +5,8 @@ import os
 import tarfile
 import hashlib
 import io
+import gzip
+import re
 
 root = Path(__file__).resolve().parent
 os.chdir(root)
@@ -28,15 +30,25 @@ for arch,machine in [("amd64",62),("arm64",183)]:
     payload[exe.name] = binary
     payload["SHA256SUMS"] = "".join(f"{hashlib.sha256(v).hexdigest()}  {k}\n" for k,v in payload.items()).encode()
     archive = out / (exe.name+".tar.gz")
-    with tarfile.open(archive,"w:gz") as tar:
-        for name,data in payload.items():
-            entry=tarfile.TarInfo("navie/"+name)
-            entry.mode = 0o755 if name in ("navie","n-ui","renew","install.sh",exe.name) else 0o644
-            entry.size=len(data)
-            tar.addfile(entry,io.BytesIO(data))
+    with archive.open("wb") as dest, gzip.GzipFile(filename="", mode="wb", fileobj=dest, mtime=0) as stream:
+        with tarfile.open(fileobj=stream, mode="w") as tar:
+            for name,data in payload.items():
+                entry=tarfile.TarInfo("navie/"+name)
+                entry.mode = 0o755 if name in ("navie","n-ui","renew","install.sh",exe.name) else 0o644
+                entry.size=len(data)
+                tar.addfile(entry,io.BytesIO(data))
     with tarfile.open(archive) as tar:
         for name,data in payload.items():
             assert tar.extractfile("navie/"+name).read()==data
     hashes.append(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n")
     print("verified",arch,archive.stat().st_size)
 (out/"SHA256SUMS").write_bytes("".join(hashes).encode())
+
+# Keep the bootstrap installer pinned to the exact archives built above.
+script = (root / "deploy.sh").read_text(encoding="utf-8")
+for arch, row in zip(("amd64", "arm64"), hashes):
+    pattern = rf"({arch}\) expected=)[0-9a-f]{{64}}"
+    script, count = re.subn(pattern, lambda m: m[1] + row.split()[0], script)
+    if count != 1:
+        raise RuntimeError(f"Missing or duplicate checksum for {arch}")
+(root / "deploy.sh").write_bytes(script.encode("utf-8"))
