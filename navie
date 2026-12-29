@@ -100,7 +100,7 @@ case "${1:-help}" in
   reset)
     cur_user=$(as_panel /usr/local/lib/navie/panel user 2>/dev/null || echo 'admin')
     read -rp "新管理员用户名（3–32 位，回车保持当前 $cur_user） " new_user
-    read -rsp '新管理员口令（12–72 字节） ' pwd
+    IFS= read -rsp '新管理员口令（12–72 字节） ' pwd
     echo
     if [[ -n $new_user ]]; then
       printf '%s' "$pwd" | as_panel /usr/local/lib/navie/panel reset -u "$new_user"

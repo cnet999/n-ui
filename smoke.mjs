@@ -10,10 +10,11 @@ const dir = mkdtempSync(resolve(tmpdir(), 'navie-test-'))
 const bin = resolve(process.argv[2] || 'navie.exe')
 const initUser = 'adm_init01'
 const nextUser = 'ops_admin9'
-const pwd = randomBytes(16).toString('hex')
-const nextPwd = randomBytes(16).toString('hex')
+// Include leading and trailing spaces to verify end-to-end whitespace parity across CLI and Web UI.
+const pwd = ' ' + randomBytes(12).toString('hex') + ' '
+const nextPwd = ' ' + randomBytes(12).toString('hex') + ' '
 const env = { ...process.env, NAVIE_HOME: dir, NAVIE_ADDR: '127.0.0.1:17891' }
-execFileSync(bin, ['reset', '-u', initUser], { env, input: pwd })
+execFileSync(bin, ['reset', '-u', initUser], { env, input: pwd + '\n' })
 assert.equal(execFileSync(bin, ['user'], { env }).toString().trim(), initUser)
 const proc = spawn(bin, [], { env, windowsHide: true })
 let browser
@@ -23,6 +24,10 @@ try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
   const errors = []
   page.on('pageerror', e => errors.push(e.message))
+  let applyRequests = 0
+  page.on('request', req => {
+    if (req.url().includes('/api/apply')) applyRequests++
+  })
   page.setDefaultTimeout(5000)
 
   await page.goto('http://127.0.0.1:17891/')
@@ -34,19 +39,23 @@ try {
 
   const click = name => page.getByRole('button', { name, exact: true }).click()
 
-  // Wrong username rejected with generic error and username preserved.
+  // Wrong username and trimmed password must both be rejected with the exact same generic error.
   await page.getByLabel('管理员用户名').fill('wrong_user')
   await page.getByLabel('管理员密码').fill(pwd)
   await click('登录')
   await page.getByText('用户名或口令错误').waitFor()
   assert.equal(await page.getByLabel('管理员用户名').inputValue(), 'wrong_user')
 
-  // Correct username + password login succeeds.
   await page.getByLabel('管理员用户名').fill(initUser)
+  await page.getByLabel('管理员密码').fill(pwd.trim())
+  await click('登录')
+  await page.getByText('用户名或口令错误').waitFor()
+
+  // Exact spaced password set via CLI logs in cleanly.
   await page.getByLabel('管理员密码').fill(pwd)
   await click('登录')
   await page.locator('.hero').waitFor()
-  await page.locator('.line', { hasText: '面板版本' }).getByText('1.4.0').waitFor()
+  await page.locator('.line', { hasText: '面板版本' }).getByText('1.5.0').waitFor()
   await page.locator('.line', { hasText: '管理员账号' }).getByText(initUser).waitFor()
   await page.locator('.line', { hasText: 'UDP 端口 (QUIC)' }).waitFor()
 
@@ -65,43 +74,78 @@ try {
   assert(svgBox.width <= 24 && svgBox.height <= 24, `hero arrow icon stretched: ${svgBox.width}x${svgBox.height}`)
   assert(svgBox.x >= btnBox.x + 40, `hero arrow overlaps button text: svg.x=${svgBox.x} btn.x=${btnBox.x}`)
 
-  // Verify saving panel settings (same path /) does NOT wipe unsaved Proxy & Accounts edits.
+  // Prepare unsaved proxy edits on Proxy & Accounts.
   await click('代理与账号')
   await page.getByPlaceholder('site.example.com').fill('Unsaved.Example.ORG')
   await click('添加账号')
   await page.getByLabel('用户名').fill('draftuser')
+
+  // Finding #02 & #03 regression:
+  // 1) Enter unsaved admin username & password edits on Panel Settings.
   await click('面板设置')
   await page.getByText(`用户 ${initUser} 登录成功`).waitFor()
+  const adminUserField = page.getByLabel(/管理员用户名/)
+  const nextPwdField = page.getByLabel(/新登录密码/)
+  await adminUserField.fill('draft_user_keep')
+  await nextPwdField.fill(nextPwd)
+
+  // 2) Pressing Ctrl+S (Windows) and Meta+S (macOS) inside credentials form must NOT invoke /api/apply.
+  applyRequests = 0
+  await adminUserField.focus()
+  await page.keyboard.press('Control+s')
+  await page.evaluate(() => {
+    document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 's', metaKey: true, bubbles: true, cancelable: true }))
+  })
+  await page.waitForTimeout(150)
+  assert.equal(applyRequests, 0, 'Ctrl+S / Meta+S inside credentials form triggered /api/apply!')
+
+  // 3) Saving unchanged panel path "/" must preserve unsaved username & password drafts.
   await click('保存面板路径')
   await page.getByText('面板路径已更新为 /').waitFor()
+  assert.equal(await adminUserField.inputValue(), 'draft_user_keep')
+  assert.equal(await nextPwdField.inputValue(), nextPwd)
+
+  // 4) Canceling a path change that would navigate away must prompt and preserve unsaved credentials.
+  let canceledPrompt = false
+  page.once('dialog', d => { canceledPrompt = true; d.dismiss() })
+  await page.getByPlaceholder('/panel-abc/').fill('/panel-cancel/')
+  await click('保存面板路径')
+  assert.equal(canceledPrompt, true, 'expected confirm dialog before navigating away with unsaved credentials')
+  assert.equal(page.url(), 'http://127.0.0.1:17891/')
+  assert.equal(await adminUserField.inputValue(), 'draft_user_keep')
+  assert.equal(await nextPwdField.inputValue(), nextPwd)
+
+  // 5) Proxy edits must still be intact.
   await click('代理与账号')
   assert.equal(await page.getByPlaceholder('site.example.com').inputValue(), 'Unsaved.Example.ORG')
   assert.equal(await page.getByLabel('用户名').inputValue(), 'draftuser')
 
-  // Test 2FA QR generation and custom panel path navigation (confirm dialog for dirty edits).
+  // 6) Return to Panel Settings and finish saving BOTH username + spaced password (after restoring path input to /).
   await click('面板设置')
+  await page.getByPlaceholder('/panel-abc/').fill('/')
+  await click('保存面板路径')
+  await page.getByText('面板路径已更新为 /').waitFor()
+  assert.equal(await adminUserField.inputValue(), 'draft_user_keep')
+  await adminUserField.fill(nextUser)
+  await page.getByLabel(/当前登录密码/).fill(pwd)
+  await page.getByLabel('确认新密码').fill(nextPwd)
+  await click('保存登录凭据')
+  await page.getByText(`已更新管理员用户名（${nextUser}）与登录密码，其他登录会话已注销`).waitFor()
+
+  // Test 2FA QR generation and custom panel path navigation (confirm dialog for dirty proxy edits).
   await click('生成绑定二维码')
   await page.locator('svg[aria-label="2FA 二维码"]').waitFor()
   await click('取消')
 
   page.once('dialog', d => d.accept())
-  await page.getByPlaceholder('/panel-abc/').fill('/panel-v14/')
+  await page.getByPlaceholder('/panel-abc/').fill('/panel-v15/')
   await click('保存面板路径')
-  await page.waitForURL('http://127.0.0.1:17891/panel-v14/')
+  await page.waitForURL('http://127.0.0.1:17891/panel-v15/')
   await page.locator('.hero').waitFor()
   const rootResp = await page.request.get('http://127.0.0.1:17891/')
   assert.equal(rootResp.status(), 404)
 
-  // Update BOTH admin login username AND password inside Panel Settings.
-  await click('面板设置')
-  await page.getByLabel(/管理员用户名/).fill(nextUser)
-  await page.getByLabel(/当前登录密码/).fill(pwd)
-  await page.getByLabel(/新登录密码/).fill(nextPwd)
-  await page.getByLabel('确认新密码').fill(nextPwd)
-  await click('保存登录凭据')
-  await page.getByText(`已更新管理员用户名（${nextUser}）与登录密码，其他登录会话已注销`).waitFor()
-
-  // Test Proxy & Accounts + QUIC toggle + password visibility.
+  // Test Proxy & Accounts + QUIC toggle + password visibility + Ctrl+S / Meta+S on Proxy page.
   await click('代理与账号')
   await page.getByPlaceholder('site.example.com').fill('Example.ORG')
   const quicCheckbox = page.getByLabel(/启用 HTTP\/3 \(QUIC\)/)
@@ -118,7 +162,6 @@ try {
   await click('网站部署')
   await page.getByLabel('网站标题').fill('验证网站')
   await page.locator('.preview').getByText('验证网站').waitFor()
-  // Test direct single HTML file upload in Static Website mode.
   await click('静态网站')
   await page.locator('input[type="file"]').setInputFiles({
     name: 'landing.html',
@@ -132,9 +175,19 @@ try {
   await click('代理与账号')
   assert.equal(await page.getByLabel('用户名').inputValue(), 'alice')
 
+  // Verify BOTH Windows Ctrl+S and macOS Meta+S dispatch proxy apply() when on Proxy & Accounts page.
   page.on('dialog', d => d.accept())
-  await click('保存并应用')
+  applyRequests = 0
+  await page.getByPlaceholder('site.example.com').focus()
+  await page.keyboard.press('Control+s')
   await page.getByText('请先在核心管理中安装 Linux 核心').waitFor()
+  assert.equal(applyRequests, 1, 'Ctrl+S on proxy page should dispatch /api/apply')
+
+  await page.evaluate(() => {
+    document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 's', metaKey: true, bubbles: true, cancelable: true }))
+  })
+  await page.waitForTimeout(250)
+  assert.equal(applyRequests, 2, 'Meta+S on proxy page should dispatch /api/apply')
 
   // Mobile 390x844 overflow check across all 6 tabs.
   await page.setViewportSize({ width: 390, height: 844 })
@@ -143,10 +196,14 @@ try {
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), name + ' overflow')
   }
 
-  // Logout and re-login under custom path with NEW username + NEW password.
+  // Logout and re-login under custom path with NEW username + NEW spaced password.
   await click('退出登录')
   await page.getByLabel('管理员用户名').waitFor()
   await page.getByLabel('管理员用户名').fill(nextUser)
+  await page.getByLabel('管理员密码').fill(nextPwd.trim())
+  await click('登录')
+  await page.getByText('用户名或口令错误').waitFor()
+
   await page.getByLabel('管理员密码').fill(nextPwd)
   await click('登录')
   await page.locator('.hero').waitFor()

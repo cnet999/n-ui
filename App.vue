@@ -168,6 +168,10 @@ const onVisChange = () => {
 
 // Credentials & panel settings state
 const adminUserInput = ref(""),
+  savedAdminUser = ref(""),
+  savedPanelPath = ref("/"),
+  metaInitialized = ref(false),
+  credForm = ref<HTMLFormElement>(),
   currentPwd = ref(""),
   nextPwd = ref(""),
   confirmPwd = ref(""),
@@ -383,12 +387,26 @@ const adminUserValid = computed(() =>
 const adminUserChanged = computed(
   () =>
     !!state.value &&
-    adminUserInput.value.trim() !== (state.value.adminUser || "admin"),
+    adminUserInput.value.trim() !== (savedAdminUser.value || "admin"),
+);
+const credDirty = computed(
+  () =>
+    !!state.value &&
+    (adminUserInput.value !== savedAdminUser.value ||
+      !!currentPwd.value ||
+      !!nextPwd.value ||
+      !!confirmPwd.value),
+);
+const panelPathDirty = computed(
+  () => !!state.value && panelPathInput.value.trim() !== savedPanelPath.value,
 );
 const nextPwdBytes = computed(() => new TextEncoder().encode(nextPwd.value).length);
 const nextPwdValid = computed(
   () =>
-    !nextPwd.value || (nextPwdBytes.value >= 12 && nextPwdBytes.value <= 72),
+    !nextPwd.value ||
+    (!/[\r\n\0]/.test(nextPwd.value) &&
+      nextPwdBytes.value >= 12 &&
+      nextPwdBytes.value <= 72),
 );
 const confirmPwdMatch = computed(
   () => !nextPwd.value || nextPwd.value === confirmPwd.value,
@@ -424,6 +442,10 @@ async function api(op: string, body: any = {}) {
   if (r.status === 401) {
     stopPoll();
     state.value = null;
+    metaInitialized.value = false;
+    currentPwd.value = "";
+    nextPwd.value = "";
+    confirmPwd.value = "";
   }
   if (!r.ok) throw Error(await r.text());
   return r.json();
@@ -488,18 +510,53 @@ async function loadAudit() {
   } catch {}
 }
 
-async function syncMeta() {
+async function syncMeta(opts?: {
+  resetCredentials?: boolean;
+  resetPanelPath?: boolean;
+}) {
   state.value = await api("state");
-  panelPathInput.value = state.value.panelPath || "/";
-  adminUserInput.value = state.value.adminUser || "admin";
+  const nextPath = state.value.panelPath || "/";
+  const nextUser = state.value.adminUser || "admin";
+  if (
+    !metaInitialized.value ||
+    opts?.resetPanelPath ||
+    panelPathInput.value === savedPanelPath.value
+  ) {
+    panelPathInput.value = nextPath;
+  }
+  if (
+    !metaInitialized.value ||
+    opts?.resetCredentials ||
+    adminUserInput.value === savedAdminUser.value
+  ) {
+    adminUserInput.value = nextUser;
+  }
+  savedPanelPath.value = nextPath;
+  savedAdminUser.value = nextUser;
+  metaInitialized.value = true;
   task.value = state.value.task || null;
   if (task.value?.running) {
     schedulePoll(task.value.id);
   }
 }
 
-async function load() {
-  await syncMeta();
+function resetCredentialsDraft() {
+  adminUserInput.value =
+    savedAdminUser.value || state.value?.adminUser || "admin";
+  currentPwd.value = "";
+  nextPwd.value = "";
+  confirmPwd.value = "";
+  credPwdShown.value = false;
+}
+
+async function load(resetAll = false) {
+  await syncMeta({ resetCredentials: resetAll, resetPanelPath: resetAll });
+  if (resetAll) {
+    currentPwd.value = "";
+    nextPwd.value = "";
+    confirmPwd.value = "";
+    credPwdShown.value = false;
+  }
   const src = state.value.draft || state.value.config;
   editorRevision.value = state.value.revision;
   subscription.value = null;
@@ -528,15 +585,44 @@ watch(page, (p) => {
 });
 
 function refresh() {
-  if (!dirty.value || confirm("放弃未应用的更改？")) job("刷新", load);
+  if (
+    !(dirty.value || credDirty.value || panelPathDirty.value) ||
+    confirm("放弃未应用的更改？")
+  ) {
+    job("刷新", () => load(true));
+  }
 }
 
 function onKeydown(e: KeyboardEvent) {
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
-    if (state.value && dirty.value && !busy.value) {
-      e.preventDefault();
-      apply();
+  if (
+    !(e.ctrlKey || e.metaKey) ||
+    e.altKey ||
+    e.key.toLowerCase() !== "s"
+  ) {
+    return;
+  }
+  if (!state.value) return;
+  e.preventDefault();
+  if (busy.value) return;
+
+  const activeEl = document.activeElement as HTMLElement | null;
+  if (activeEl?.closest('[data-save-scope="credentials"]')) {
+    if (canSubmitCredentials.value) {
+      saveCredentials();
+    } else {
+      credForm.value?.reportValidity();
     }
+    return;
+  }
+  if (activeEl?.closest('[data-save-scope="panel-path"]')) {
+    if (panelPathDirty.value) {
+      savePanelPath();
+    }
+    return;
+  }
+  // Only dispatch proxy apply() on configuration pages, never from Panel Settings or Core.
+  if (page.value <= 3 && dirty.value) {
+    apply();
   }
 }
 
@@ -585,7 +671,7 @@ function login() {
     loginPwdShown.value = false;
     totpCode.value = "";
     needTotp.value = false;
-    await load();
+    await load(true);
   });
 }
 
@@ -621,7 +707,7 @@ function saveCredentials() {
     nextPwd.value = "";
     confirmPwd.value = "";
     credPwdShown.value = false;
-    await syncMeta();
+    await syncMeta({ resetCredentials: true });
     await loadAudit();
     if (res?.userChanged && res?.passwordChanged) {
       return `已更新管理员用户名（${res.adminUser}）与登录密码，其他登录会话已注销`;
@@ -641,10 +727,13 @@ function savePanelPath() {
     if (!target.startsWith("/")) target = "/" + target;
     if (!target.endsWith("/")) target += "/";
   }
+  const hasProxyEdits = JSON.stringify(c.value) !== editorBaseline.value;
   if (
     target !== location.pathname &&
-    JSON.stringify(c.value) !== editorBaseline.value &&
-    !confirm("切换面板路径将刷新页面，未保存的代理配置修改将会丢失，是否继续？")
+    (hasProxyEdits || credDirty.value) &&
+    !confirm(
+      "切换面板路径将刷新页面，未保存的配置或登录凭据编辑将会丢失，是否继续？",
+    )
   ) {
     return;
   }
@@ -655,7 +744,7 @@ function savePanelPath() {
       location.assign(next);
       return "路径已更新，正在跳转到新地址…";
     }
-    await syncMeta();
+    await syncMeta({ resetPanelPath: true });
     await loadAudit();
     return "面板路径已更新为 " + next;
   });
@@ -2280,7 +2369,11 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
               支持单独修改登录用户名、单独修改密码或同时修改。保存后会自动注销其他登录会话；忘记时可在服务器运行
               <code>sudo navie user</code> 或 <code>sudo navie reset</code>。
             </p>
-            <form @submit.prevent="saveCredentials">
+            <form
+              ref="credForm"
+              data-save-scope="credentials"
+              @submit.prevent="saveCredentials"
+            >
               <div class="pair">
                 <label>
                   管理员用户名（3–32 位字母、数字、. _ -）
@@ -2368,11 +2461,18 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                 >
                   <Check aria-hidden="true" />保存登录凭据
                 </button>
+                <button
+                  v-if="credDirty"
+                  type="button"
+                  @click="resetCredentialsDraft"
+                >
+                  还原编辑
+                </button>
               </div>
             </form>
           </section>
 
-          <section>
+          <section data-save-scope="panel-path">
             <div class="card-head">
               <h3><Settings aria-hidden="true" />自定义面板访问路径</h3>
               <code class="mono">{{ state.panelPath || "/" }}</code>

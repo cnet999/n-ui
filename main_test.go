@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -670,5 +671,254 @@ func TestCore(t *testing.T) {
 	}
 	if _, _, _, ok := selectAsset(rel, "arm64"); ok {
 		t.Fatal("arm64 must not select generic amd64 tarball")
+	}
+}
+
+func TestConcurrentCredentialUpdates(t *testing.T) {
+	fixture(t)
+	local = true
+	if err := resetAdminCLI("admin", []byte("initial-password-123")); err != nil {
+		t.Fatal(err)
+	}
+	h := routes()
+
+	post := func(op, body, ip string, cookie *http.Cookie) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/"+op, strings.NewReader(body))
+		req.RemoteAddr = ip + ":54321"
+		req.Header.Set("X-Navie", "1")
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+
+	loginAs := func(user, pwd, ip string) *http.Cookie {
+		t.Helper()
+		b, _ := json.Marshal(map[string]string{"Username": user, "Password": pwd})
+		w := post("login", string(b), ip, nil)
+		if w.Code != 200 || len(w.Result().Cookies()) != 1 {
+			t.Fatalf("login(%q) failed: %d %s", user, w.Code, w.Body.String())
+		}
+		return w.Result().Cookies()[0]
+	}
+
+	// 1) Two concurrent sessions both verify the same initial password and race to commit different passwords.
+	cA := loginAs("admin", "initial-password-123", "192.0.2.50")
+	cB := loginAs("admin", "initial-password-123", "192.0.2.51")
+
+	var barrierWG sync.WaitGroup
+	barrierWG.Add(2)
+	release := make(chan struct{})
+	beforeCredentialsCommit = func() {
+		barrierWG.Done()
+		<-release
+	}
+	defer func() { beforeCredentialsCommit = nil }()
+
+	type result struct {
+		name string
+		pwd  string
+		rec  *httptest.ResponseRecorder
+	}
+	results := make(chan result, 2)
+	go func() {
+		results <- result{"A", "concurrent-pass-AAA1", post("credentials", `{"Current":"initial-password-123","Next":"concurrent-pass-AAA1"}`, "192.0.2.50", cA)}
+	}()
+	go func() {
+		results <- result{"B", "concurrent-pass-BBB2", post("credentials", `{"Current":"initial-password-123","Next":"concurrent-pass-BBB2"}`, "192.0.2.51", cB)}
+	}()
+
+	// Wait until BOTH requests have read the same snapshot and finished bcrypt before releasing commits.
+	barrierWG.Wait()
+	close(release)
+
+	r1, r2 := <-results, <-results
+	beforeCredentialsCommit = nil
+
+	var winner, loser result
+	switch {
+	case r1.rec.Code == 200 && r2.rec.Code == 409:
+		winner, loser = r1, r2
+	case r2.rec.Code == 200 && r1.rec.Code == 409:
+		winner, loser = r2, r1
+	default:
+		t.Fatalf("expected exactly one 200 and one 409, got %s=%d(%s) %s=%d(%s)",
+			r1.name, r1.rec.Code, r1.rec.Body.String(),
+			r2.name, r2.rec.Code, r2.rec.Body.String())
+	}
+
+	// Conflicting request must NOT issue any cookie.
+	if len(loser.rec.Result().Cookies()) != 0 {
+		t.Fatalf("loser %s must not receive session cookie", loser.name)
+	}
+	// Winner's rotated cookie must remain valid (not revoked by the conflicting request).
+	winCookie := winner.rec.Result().Cookies()[0]
+	if w := post("state", "", "192.0.2.50", winCookie); w.Code != 200 {
+		t.Fatalf("winner session was unexpectedly revoked: %d %s", w.Code, w.Body.String())
+	}
+	// Winner password logs in; loser password and initial password both fail.
+	_ = loginAs("admin", winner.pwd, "192.0.2.52")
+	for _, badPwd := range []string{loser.pwd, "initial-password-123"} {
+		b, _ := json.Marshal(map[string]string{"Username": "admin", "Password": badPwd})
+		if w := post("login", string(b), "192.0.2.53", nil); w.Code != 400 {
+			t.Fatalf("expected non-winning password %q rejected, got %d", badPwd, w.Code)
+		}
+	}
+
+	// 2) Concurrent username change vs password change share the same credential version.
+	cU := loginAs("admin", winner.pwd, "192.0.2.54")
+	cP := loginAs("admin", winner.pwd, "192.0.2.55")
+	var wg2 sync.WaitGroup
+	wg2.Add(2)
+	rel2 := make(chan struct{})
+	beforeCredentialsCommit = func() {
+		wg2.Done()
+		<-rel2
+	}
+	res2 := make(chan result, 2)
+	go func() {
+		b, _ := json.Marshal(map[string]string{"Current": winner.pwd, "Username": "ops_shared_ver"})
+		res2 <- result{"user", winner.pwd, post("credentials", string(b), "192.0.2.54", cU)}
+	}()
+	go func() {
+		b, _ := json.Marshal(map[string]string{"Current": winner.pwd, "Next": "shared-ver-new-pass9"})
+		res2 <- result{"pass", "shared-ver-new-pass9", post("credentials", string(b), "192.0.2.55", cP)}
+	}()
+	wg2.Wait()
+	close(rel2)
+	u1, u2 := <-res2, <-res2
+	beforeCredentialsCommit = nil
+	if !((u1.rec.Code == 200 && u2.rec.Code == 409) || (u2.rec.Code == 200 && u1.rec.Code == 409)) {
+		t.Fatalf("expected shared-version 200/409 conflict, got %s=%d %s=%d", u1.name, u1.rec.Code, u2.name, u2.rec.Code)
+	}
+	w2Win := u1
+	if u2.rec.Code == 200 {
+		w2Win = u2
+	}
+	curUser := "admin"
+	curPwd := winner.pwd
+	if w2Win.name == "user" {
+		curUser = "ops_shared_ver"
+	} else {
+		curPwd = w2Win.pwd
+	}
+	if w := post("state", "", "192.0.2.54", w2Win.rec.Result().Cookies()[0]); w.Code != 200 {
+		t.Fatalf("shared-version winner session revoked: %d", w.Code)
+	}
+	_ = loginAs(curUser, curPwd, "192.0.2.56")
+
+	// 3) Sequential username-only, password-only, and combined updates.
+	cSeq := loginAs(curUser, curPwd, "192.0.2.57")
+	bOnlyUser, _ := json.Marshal(map[string]string{"Current": curPwd, "Username": "seq_user_1"})
+	wOnlyUser := post("credentials", string(bOnlyUser), "192.0.2.57", cSeq)
+	if wOnlyUser.Code != 200 {
+		t.Fatalf("username-only failed: %d %s", wOnlyUser.Code, wOnlyUser.Body.String())
+	}
+	cSeq = wOnlyUser.Result().Cookies()[0]
+	_ = loginAs("seq_user_1", curPwd, "192.0.2.58")
+
+	bOnlyPwd, _ := json.Marshal(map[string]string{"Current": curPwd, "Next": "seq-only-password-12"})
+	wOnlyPwd := post("credentials", string(bOnlyPwd), "192.0.2.57", cSeq)
+	if wOnlyPwd.Code != 200 {
+		t.Fatalf("password-only failed: %d %s", wOnlyPwd.Code, wOnlyPwd.Body.String())
+	}
+	cSeq = wOnlyPwd.Result().Cookies()[0]
+	_ = loginAs("seq_user_1", "seq-only-password-12", "192.0.2.59")
+
+	bBoth, _ := json.Marshal(map[string]string{"Current": "seq-only-password-12", "Username": "seq_user_2", "Next": "seq-both-password-34"})
+	wBoth := post("credentials", string(bBoth), "192.0.2.57", cSeq)
+	if wBoth.Code != 200 {
+		t.Fatalf("combined update failed: %d %s", wBoth.Code, wBoth.Body.String())
+	}
+	_ = loginAs("seq_user_2", "seq-both-password-34", "192.0.2.60")
+}
+
+func TestPasswordWhitespaceParityWebAndCLI(t *testing.T) {
+	fixture(t)
+	local = true
+	h := routes()
+
+	post := func(op, body, ip string, cookie *http.Cookie) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/"+op, strings.NewReader(body))
+		req.RemoteAddr = ip + ":54321"
+		req.Header.Set("X-Navie", "1")
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+
+	cases := []struct {
+		name      string
+		pwd       string
+		wantValid bool
+	}{
+		{"leading-space-12", " 12345678901", true},
+		{"trailing-space-12", "12345678901 ", true},
+		{"both-spaces", "  secret pass  ", true},
+		{"internal-spaces", "correct horse battery", true},
+		{"plain-12-boundary", "plain12bytes", true},
+		{"plain-72-boundary", strings.Repeat("p", 72), true},
+		{"too-short-11-with-space", " 1234567890", false},
+		{"too-short-11-plain", "12345678901", false},
+		{"too-long-73-with-space", " " + strings.Repeat("a", 72), false},
+		{"embedded-newline", "valid\npassword12", false},
+	}
+
+	for idx, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ipBase := "192.0.2." + strconv.Itoa(100+idx)
+			// 1) Test CLI entry (with trailing newline simulating piped stdin).
+			seed := "seed-password-1234"
+			if err := resetAdminCLI("admin", []byte(seed+"\n")); err != nil {
+				t.Fatal(err)
+			}
+			cliErr := resetAdminCLI("admin", []byte(tc.pwd+"\r\n"))
+			if (cliErr == nil) != tc.wantValid {
+				t.Fatalf("CLI valid=%v want=%v (err=%v)", cliErr == nil, tc.wantValid, cliErr)
+			}
+			if tc.wantValid {
+				b, _ := json.Marshal(map[string]string{"Username": "admin", "Password": tc.pwd})
+				if w := post("login", string(b), ipBase, nil); w.Code != 200 {
+					t.Fatalf("CLI password login failed: %d %s", w.Code, w.Body.String())
+				}
+				if trimmed := strings.TrimSpace(tc.pwd); trimmed != tc.pwd {
+					bt, _ := json.Marshal(map[string]string{"Username": "admin", "Password": trimmed})
+					if w := post("login", string(bt), ipBase, nil); w.Code != 400 {
+						t.Fatalf("trimmed password should not match spaced password: %d", w.Code)
+					}
+				}
+			}
+
+			// 2) Test Web API entry from clean seed and confirm exact parity with CLI.
+			if err := resetAdminCLI("admin", []byte(seed)); err != nil {
+				t.Fatal(err)
+			}
+			bLogin, _ := json.Marshal(map[string]string{"Username": "admin", "Password": seed})
+			lw := post("login", string(bLogin), ipBase, nil)
+			if lw.Code != 200 {
+				t.Fatalf("seed login failed: %d", lw.Code)
+			}
+			cookie := lw.Result().Cookies()[0]
+			bCred, _ := json.Marshal(map[string]string{"Current": seed, "Next": tc.pwd})
+			cw := post("credentials", string(bCred), ipBase, cookie)
+			webValid := cw.Code == 200
+			if webValid != tc.wantValid {
+				t.Fatalf("Web valid=%v want=%v (%d %s)", webValid, tc.wantValid, cw.Code, cw.Body.String())
+			}
+			if (cliErr == nil) != webValid {
+				t.Fatalf("CLI vs Web mismatch for %q: cli=%v web=%v", tc.name, cliErr == nil, webValid)
+			}
+			if tc.wantValid {
+				b, _ := json.Marshal(map[string]string{"Username": "admin", "Password": tc.pwd})
+				if w := post("login", string(b), ipBase, nil); w.Code != 200 {
+					t.Fatalf("Web password login failed: %d %s", w.Code, w.Body.String())
+				}
+			}
+		})
 	}
 }

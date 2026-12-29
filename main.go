@@ -43,6 +43,8 @@ var lastMu sync.Mutex
 var last string
 var taskMu sync.Mutex
 var currentJob *TaskStatus
+var credMu sync.Mutex
+var beforeCredentialsCommit func()
 var local bool
 
 const defaultAdminUser = "admin"
@@ -52,10 +54,137 @@ const defaultAdminUser = "admin"
 var dummyBcryptHash = []byte("$2a$12$C6UzMDM.H6dfI/f/IKxGhuOb7yV8gQ4uO9A7k/d5cV1b3x7o1w7yW")
 
 var errEditConflict = errors.New("配置或草稿已变更，请刷新后重新编辑")
+var errCredentialConflict = errors.New("管理员凭据已被其他会话修改，请刷新或重新登录后重试")
 var errTaskBusy = errors.New("已有后台任务正在执行，请等待完成")
 
 func validAdminUsername(u string) bool {
 	return match("[a-zA-Z0-9_.-]{3,32}", u)
+}
+
+// trimLineEnding strips only trailing line terminators (\r/\n) from CLI piped stdin
+// without altering intentional leading or trailing spaces inside a password.
+func trimLineEnding(b []byte) string {
+	s := string(b)
+	for strings.HasSuffix(s, "\n") || strings.HasSuffix(s, "\r") {
+		if strings.HasSuffix(s, "\r\n") {
+			s = strings.TrimSuffix(s, "\r\n")
+		} else {
+			s = s[:len(s)-1]
+		}
+	}
+	return s
+}
+
+func validateAdminPassword(p string) error {
+	if strings.ContainsAny(p, "\r\n\x00") {
+		return errors.New("口令不能包含换行或空字符")
+	}
+	if len(p) < 12 || len(p) > 72 {
+		return errors.New("口令须为 12–72 字节")
+	}
+	return nil
+}
+
+type adminSnapshot struct {
+	user string
+	hash string
+	ver  string
+}
+
+func readAdminSnapshot() (adminSnapshot, error) {
+	credMu.Lock()
+	defer credMu.Unlock()
+	u, _, err := adminUsername()
+	if err != nil {
+		return adminSnapshot{}, err
+	}
+	h, err := get("admin")
+	if err != nil {
+		return adminSnapshot{}, err
+	}
+	v, err := get("admin_ver")
+	if err != nil {
+		return adminSnapshot{}, err
+	}
+	return adminSnapshot{user: u, hash: h, ver: v}, nil
+}
+
+func resetAdminCLI(nextUser string, rawInput []byte) error {
+	nextUser = strings.TrimSpace(nextUser)
+	if nextUser != "" && !validAdminUsername(nextUser) {
+		return errors.New("管理员用户名须为 3–32 位字母、数字、. _ -")
+	}
+	p := trimLineEnding(rawInput)
+	if err := validateAdminPassword(p); err != nil {
+		return err
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(p), 12)
+	if err != nil {
+		return err
+	}
+	credMu.Lock()
+	defer credMu.Unlock()
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if nextUser != "" {
+		if _, err := tx.Exec("INSERT OR REPLACE INTO kv VALUES('admin_user',?)", nextUser); err != nil {
+			return err
+		}
+	} else {
+		var existing string
+		err := tx.QueryRow("SELECT v FROM kv WHERE k='admin_user'").Scan(&existing)
+		if err != nil && err != sql.ErrNoRows {
+			return err
+		}
+		if strings.TrimSpace(existing) == "" {
+			if _, err := tx.Exec("INSERT OR REPLACE INTO kv VALUES('admin_user',?)", defaultAdminUser); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := tx.Exec("INSERT OR REPLACE INTO kv VALUES('admin',?)", string(hash)); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("INSERT OR REPLACE INTO kv VALUES('admin_ver',?)", token()[:16]); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if nextUser != "" {
+		recordAudit("local-cli", "credentials", true, "终端重置管理员用户名("+nextUser+")与口令")
+	} else {
+		recordAudit("local-cli", "password", true, "终端重置管理员口令")
+	}
+	return nil
+}
+
+func resetAdminUserCLI(rawUser string) (string, error) {
+	u := strings.TrimSpace(rawUser)
+	if !validAdminUsername(u) {
+		return "", errors.New("管理员用户名须为 3–32 位字母、数字、. _ -")
+	}
+	credMu.Lock()
+	defer credMu.Unlock()
+	tx, err := db.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("INSERT OR REPLACE INTO kv VALUES('admin_user',?)", u); err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec("INSERT OR REPLACE INTO kv VALUES('admin_ver',?)", token()[:16]); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	recordAudit("local-cli", "credentials", true, "终端修改管理员用户名为 "+u)
+	return u, nil
 }
 
 func adminUsername() (string, bool, error) {
@@ -216,30 +345,7 @@ func main() {
 					nextUser = strings.TrimSpace(strings.TrimPrefix(os.Args[i], "-u="))
 				}
 			}
-			if nextUser != "" && !validAdminUsername(nextUser) {
-				log.Fatal("管理员用户名须为 3–32 位字母、数字、. _ -")
-			}
-			p := strings.TrimSpace(string(readInput()))
-			if len(p) > 72 || len(p) < 12 {
-				log.Fatal("密码须为 12–72 字节")
-			}
-			hash, e := bcrypt.GenerateFromPassword([]byte(p), 12)
-			must(e)
-			if nextUser != "" {
-				must(set("admin_user", nextUser))
-			} else {
-				existing, err := get("admin_user")
-				must(err)
-				if strings.TrimSpace(existing) == "" {
-					must(set("admin_user", defaultAdminUser))
-				}
-			}
-			must(set("admin", string(hash)))
-			if nextUser != "" {
-				recordAudit("local-cli", "credentials", true, "终端重置管理员用户名("+nextUser+")与口令")
-			} else {
-				recordAudit("local-cli", "password", true, "终端重置管理员口令")
-			}
+			must(resetAdminCLI(nextUser, readInput()))
 			return
 		case "user":
 			u, _, err := adminUsername()
@@ -249,16 +355,13 @@ func main() {
 		case "reset-user":
 			var u string
 			if len(os.Args) > 2 {
-				u = strings.TrimSpace(os.Args[2])
+				u = os.Args[2]
 			} else {
-				u = strings.TrimSpace(string(readInput()))
+				u = string(readInput())
 			}
-			if !validAdminUsername(u) {
-				log.Fatal("管理员用户名须为 3–32 位字母、数字、. _ -")
-			}
-			must(set("admin_user", u))
-			recordAudit("local-cli", "credentials", true, "终端修改管理员用户名为 "+u)
-			fmt.Println("管理员用户名已更新为", u)
+			saved, err := resetAdminUserCLI(u)
+			must(err)
+			fmt.Println("管理员用户名已更新为", saved)
 			return
 		case "path":
 			p := getPanelPath()
@@ -401,14 +504,12 @@ func login(w http.ResponseWriter, r *http.Request) (any, error) {
 	var in struct{ Username, Password, Code string }
 	decodeErr := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in)
 	in.Username = strings.TrimSpace(in.Username)
-	adminHash, dbErr := get("admin")
-	if dbErr != nil {
+	snap, snapErr := readAdminSnapshot()
+	if snapErr != nil {
 		return nil, errors.New("读取管理员凭据失败")
 	}
-	wantUser, _, userErr := adminUsername()
-	if userErr != nil {
-		return nil, errors.New("读取管理员凭据失败")
-	}
+	wantUser := snap.user
+	adminHash := snap.hash
 	hashToCheck := []byte(adminHash)
 	if len(hashToCheck) == 0 {
 		hashToCheck = dummyBcryptHash
@@ -467,28 +568,26 @@ func updateCredentials(w http.ResponseWriter, r *http.Request, requirePassword b
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in); err != nil {
 		return nil, errors.New("参数格式无效")
 	}
-	curUser, _, err := adminUsername()
+	snap, err := readAdminSnapshot()
 	if err != nil {
 		return nil, errors.New("读取管理员凭据失败")
 	}
-	adminHash, err := get("admin")
-	if err != nil {
-		return nil, errors.New("读取管理员凭据失败")
-	}
-	if adminHash == "" || bcrypt.CompareHashAndPassword([]byte(adminHash), []byte(in.Current)) != nil {
+	if snap.hash == "" || bcrypt.CompareHashAndPassword([]byte(snap.hash), []byte(in.Current)) != nil {
 		recordAudit(ip, "credentials", false, "当前口令校验失败")
 		return nil, errors.New("当前口令错误")
 	}
 
 	nextUser := strings.TrimSpace(in.Username)
-	userChanged := nextUser != "" && nextUser != curUser
+	userChanged := nextUser != "" && nextUser != snap.user
 	if userChanged && !validAdminUsername(nextUser) {
 		return nil, errors.New("管理员用户名须为 3–32 位字母、数字、. _ -")
 	}
 
 	pwChanged := in.Next != "" || requirePassword
-	if pwChanged && (len(in.Next) < 12 || len(in.Next) > 72) {
-		return nil, errors.New("新口令须为 12–72 字节")
+	if pwChanged {
+		if err := validateAdminPassword(in.Next); err != nil {
+			return nil, err
+		}
 	}
 	if !userChanged && !pwChanged {
 		return nil, errors.New("未检测到用户名或口令变更")
@@ -503,33 +602,85 @@ func updateCredentials(w http.ResponseWriter, r *http.Request, requirePassword b
 		nextHash = string(h)
 	}
 
+	if hook := beforeCredentialsCommit; hook != nil {
+		hook()
+	}
+
+	credMu.Lock()
 	tx, err := db.Begin()
 	if err != nil {
+		credMu.Unlock()
 		return nil, err
 	}
 	defer tx.Rollback()
+
+	readKV := func(k string) (string, error) {
+		var v string
+		e := tx.QueryRow("SELECT v FROM kv WHERE k=?", k).Scan(&v)
+		if e == sql.ErrNoRows {
+			return "", nil
+		}
+		return v, e
+	}
+	liveUser, err := readKV("admin_user")
+	if err != nil {
+		credMu.Unlock()
+		return nil, err
+	}
+	liveUser = strings.TrimSpace(liveUser)
+	if liveUser == "" {
+		liveUser = defaultAdminUser
+	}
+	liveHash, err := readKV("admin")
+	if err != nil {
+		credMu.Unlock()
+		return nil, err
+	}
+	liveVer, err := readKV("admin_ver")
+	if err != nil {
+		credMu.Unlock()
+		return nil, err
+	}
+	// Reject stale updates if another session modified username or password concurrently.
+	if liveVer != snap.ver || liveHash != snap.hash || liveUser != snap.user {
+		_ = tx.Rollback()
+		credMu.Unlock()
+		recordAudit(ip, "credentials", false, "管理员凭据并发修改冲突")
+		return nil, errCredentialConflict
+	}
+
 	if userChanged {
 		if _, err := tx.Exec("INSERT OR REPLACE INTO kv VALUES('admin_user',?)", nextUser); err != nil {
+			credMu.Unlock()
 			return nil, err
 		}
 	}
 	if pwChanged {
 		if _, err := tx.Exec("INSERT OR REPLACE INTO kv VALUES('admin',?)", nextHash); err != nil {
+			credMu.Unlock()
 			return nil, err
 		}
 	}
+	if _, err := tx.Exec("INSERT OR REPLACE INTO kv VALUES('admin_ver',?)", token()[:16]); err != nil {
+		credMu.Unlock()
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
+		credMu.Unlock()
 		return nil, err
 	}
 
-	finalUser := curUser
+	finalUser := snap.user
 	if userChanged {
 		finalUser = nextUser
 	}
+	// Rotate sessions under credMu so a concurrent conflicting request can never
+	// revoke or race with the winning request's newly issued session.
 	auth.Lock()
 	clear(sessions)
 	issueSession(w, r)
 	auth.Unlock()
+	credMu.Unlock()
 
 	var summary string
 	switch {
@@ -811,7 +962,7 @@ func routes() http.Handler {
 		}
 		if err != nil {
 			err = readLimitedError(err)
-			if errors.Is(err, errTaskBusy) || errors.Is(err, errEditConflict) {
+			if errors.Is(err, errTaskBusy) || errors.Is(err, errEditConflict) || errors.Is(err, errCredentialConflict) {
 				http.Error(w, err.Error(), 409)
 				return
 			}
