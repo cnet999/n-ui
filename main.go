@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"database/sql"
 	"embed"
 	"encoding/hex"
@@ -44,8 +45,30 @@ var taskMu sync.Mutex
 var currentJob *TaskStatus
 var local bool
 
+const defaultAdminUser = "admin"
+
+// Precomputed valid bcrypt hash used as a constant-time fallback so login response
+// latency never leaks whether credentials exist or whether username matched.
+var dummyBcryptHash = []byte("$2a$12$C6UzMDM.H6dfI/f/IKxGhuOb7yV8gQ4uO9A7k/d5cV1b3x7o1w7yW")
+
 var errEditConflict = errors.New("配置或草稿已变更，请刷新后重新编辑")
 var errTaskBusy = errors.New("已有后台任务正在执行，请等待完成")
+
+func validAdminUsername(u string) bool {
+	return match("[a-zA-Z0-9_.-]{3,32}", u)
+}
+
+func adminUsername() (string, bool, error) {
+	u, err := get("admin_user")
+	if err != nil {
+		return "", false, err
+	}
+	u = strings.TrimSpace(u)
+	if u == "" {
+		return defaultAdminUser, true, nil
+	}
+	return u, u == defaultAdminUser, nil
+}
 
 type attemptBucket struct {
 	count  int
@@ -182,14 +205,60 @@ func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "reset":
+			var nextUser string
+			for i := 2; i < len(os.Args); i++ {
+				if (os.Args[i] == "-u" || os.Args[i] == "--user") && i+1 < len(os.Args) {
+					nextUser = strings.TrimSpace(os.Args[i+1])
+					i++
+				} else if strings.HasPrefix(os.Args[i], "--user=") {
+					nextUser = strings.TrimSpace(strings.TrimPrefix(os.Args[i], "--user="))
+				} else if strings.HasPrefix(os.Args[i], "-u=") {
+					nextUser = strings.TrimSpace(strings.TrimPrefix(os.Args[i], "-u="))
+				}
+			}
+			if nextUser != "" && !validAdminUsername(nextUser) {
+				log.Fatal("管理员用户名须为 3–32 位字母、数字、. _ -")
+			}
 			p := strings.TrimSpace(string(readInput()))
 			if len(p) > 72 || len(p) < 12 {
 				log.Fatal("密码须为 12–72 字节")
 			}
 			hash, e := bcrypt.GenerateFromPassword([]byte(p), 12)
 			must(e)
+			if nextUser != "" {
+				must(set("admin_user", nextUser))
+			} else {
+				existing, err := get("admin_user")
+				must(err)
+				if strings.TrimSpace(existing) == "" {
+					must(set("admin_user", defaultAdminUser))
+				}
+			}
 			must(set("admin", string(hash)))
-			recordAudit("local-cli", "password", true, "终端重置管理员口令")
+			if nextUser != "" {
+				recordAudit("local-cli", "credentials", true, "终端重置管理员用户名("+nextUser+")与口令")
+			} else {
+				recordAudit("local-cli", "password", true, "终端重置管理员口令")
+			}
+			return
+		case "user":
+			u, _, err := adminUsername()
+			must(err)
+			fmt.Println(u)
+			return
+		case "reset-user":
+			var u string
+			if len(os.Args) > 2 {
+				u = strings.TrimSpace(os.Args[2])
+			} else {
+				u = strings.TrimSpace(string(readInput()))
+			}
+			if !validAdminUsername(u) {
+				log.Fatal("管理员用户名须为 3–32 位字母、数字、. _ -")
+			}
+			must(set("admin_user", u))
+			recordAudit("local-cli", "credentials", true, "终端修改管理员用户名为 "+u)
+			fmt.Println("管理员用户名已更新为", u)
 			return
 		case "path":
 			p := getPanelPath()
@@ -329,13 +398,26 @@ func login(w http.ResponseWriter, r *http.Request) (any, error) {
 	}
 	auth.Unlock()
 
-	var in struct{ Password, Code string }
+	var in struct{ Username, Password, Code string }
 	decodeErr := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in)
+	in.Username = strings.TrimSpace(in.Username)
 	adminHash, dbErr := get("admin")
 	if dbErr != nil {
-		return nil, errors.New("读取管理员口令失败")
+		return nil, errors.New("读取管理员凭据失败")
 	}
-	valid := decodeErr == nil && adminHash != "" && bcrypt.CompareHashAndPassword([]byte(adminHash), []byte(in.Password)) == nil
+	wantUser, _, userErr := adminUsername()
+	if userErr != nil {
+		return nil, errors.New("读取管理员凭据失败")
+	}
+	hashToCheck := []byte(adminHash)
+	if len(hashToCheck) == 0 {
+		hashToCheck = dummyBcryptHash
+	}
+	// Always perform bcrypt verification before combining with constant-time username check
+	// so response latency never leaks whether a username is valid.
+	pwOK := bcrypt.CompareHashAndPassword(hashToCheck, []byte(in.Password)) == nil && adminHash != ""
+	userOK := subtle.ConstantTimeCompare([]byte(wantUser), []byte(in.Username)) == 1
+	valid := decodeErr == nil && userOK && pwOK
 
 	recordFailure := func(reason string) error {
 		auth.Lock()
@@ -352,7 +434,7 @@ func login(w http.ResponseWriter, r *http.Request) (any, error) {
 	}
 
 	if !valid {
-		return nil, recordFailure("口令错误")
+		return nil, recordFailure("用户名或口令错误")
 	}
 	totpSt, err := loadTOTP()
 	if err != nil {
@@ -372,43 +454,100 @@ func login(w http.ResponseWriter, r *http.Request) (any, error) {
 	issueSession(w, r)
 	auth.Unlock()
 	if totpSt.Enabled {
-		recordAudit(key, "login", true, "口令 + 2FA 登录成功")
+		recordAudit(key, "login", true, "用户 "+wantUser+" 口令 + 2FA 登录成功")
 	} else {
-		recordAudit(key, "login", true, "口令登录成功")
+		recordAudit(key, "login", true, "用户 "+wantUser+" 登录成功")
 	}
 	return "ok", nil
 }
 
-func changePassword(w http.ResponseWriter, r *http.Request) error {
+func updateCredentials(w http.ResponseWriter, r *http.Request, requirePassword bool) (map[string]any, error) {
 	ip := clientKey(r)
-	var in struct{ Current, Next string }
+	var in struct{ Current, Username, Next string }
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in); err != nil {
-		return errors.New("参数格式无效")
+		return nil, errors.New("参数格式无效")
 	}
-	if len(in.Next) < 12 || len(in.Next) > 72 {
-		return errors.New("新口令须为 12–72 字节")
+	curUser, _, err := adminUsername()
+	if err != nil {
+		return nil, errors.New("读取管理员凭据失败")
 	}
 	adminHash, err := get("admin")
 	if err != nil {
-		return errors.New("读取管理员口令失败")
+		return nil, errors.New("读取管理员凭据失败")
 	}
-	if bcrypt.CompareHashAndPassword([]byte(adminHash), []byte(in.Current)) != nil {
-		recordAudit(ip, "password", false, "当前口令校验失败")
-		return errors.New("当前口令错误")
+	if adminHash == "" || bcrypt.CompareHashAndPassword([]byte(adminHash), []byte(in.Current)) != nil {
+		recordAudit(ip, "credentials", false, "当前口令校验失败")
+		return nil, errors.New("当前口令错误")
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(in.Next), 12)
+
+	nextUser := strings.TrimSpace(in.Username)
+	userChanged := nextUser != "" && nextUser != curUser
+	if userChanged && !validAdminUsername(nextUser) {
+		return nil, errors.New("管理员用户名须为 3–32 位字母、数字、. _ -")
+	}
+
+	pwChanged := in.Next != "" || requirePassword
+	if pwChanged && (len(in.Next) < 12 || len(in.Next) > 72) {
+		return nil, errors.New("新口令须为 12–72 字节")
+	}
+	if !userChanged && !pwChanged {
+		return nil, errors.New("未检测到用户名或口令变更")
+	}
+
+	var nextHash string
+	if pwChanged {
+		h, err := bcrypt.GenerateFromPassword([]byte(in.Next), 12)
+		if err != nil {
+			return nil, err
+		}
+		nextHash = string(h)
+	}
+
+	tx, err := db.Begin()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if err := set("admin", string(hash)); err != nil {
-		return err
+	defer tx.Rollback()
+	if userChanged {
+		if _, err := tx.Exec("INSERT OR REPLACE INTO kv VALUES('admin_user',?)", nextUser); err != nil {
+			return nil, err
+		}
+	}
+	if pwChanged {
+		if _, err := tx.Exec("INSERT OR REPLACE INTO kv VALUES('admin',?)", nextHash); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	finalUser := curUser
+	if userChanged {
+		finalUser = nextUser
 	}
 	auth.Lock()
 	clear(sessions)
 	issueSession(w, r)
 	auth.Unlock()
-	recordAudit(ip, "password", true, "修改管理员口令并注销其他会话")
-	return nil
+
+	var summary string
+	switch {
+	case userChanged && pwChanged:
+		summary = "修改管理员用户名(" + finalUser + ")与口令并注销其他会话"
+	case userChanged:
+		summary = "修改管理员用户名为 " + finalUser + " 并注销其他会话"
+	default:
+		summary = "修改管理员口令并注销其他会话"
+	}
+	recordAudit(ip, "credentials", true, summary)
+	return map[string]any{
+		"ok":               true,
+		"adminUser":        finalUser,
+		"defaultAdminUser": finalUser == defaultAdminUser,
+		"userChanged":      userChanged,
+		"passwordChanged":  pwChanged,
+	}, nil
 }
 
 func normalizeAuthority(s string) string {
@@ -654,10 +793,10 @@ func routes() http.Handler {
 			switch op {
 			case "logout":
 				recordAudit(clientKey(r), "logout", true, "退出登录")
-			case "state", "task", "releases", "export", "password", "dns", "install",
+			case "state", "task", "releases", "export", "password", "credentials", "dns", "install",
 				"audit", "backup", "totp/setup", "totp/enable", "totp/disable":
 				result, err = action(op, sid, w, r)
-				if op == "password" || op == "settings/path" || op == "totp/enable" || op == "totp/disable" || op == "backup" || op == "draft/discard" {
+				if op == "password" || op == "credentials" || op == "settings/path" || op == "totp/enable" || op == "totp/disable" || op == "backup" || op == "draft/discard" {
 					setLast(op, err)
 				}
 			default:
@@ -710,6 +849,10 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 			return nil, err
 		}
 		totpSt, _ := loadTOTP()
+		adminUser, isDefUser, err := adminUsername()
+		if err != nil {
+			return nil, err
+		}
 		var draftCfg any
 		var draftNotes []string
 		if d != nil {
@@ -722,25 +865,27 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 			draftNotes = d.Notes
 		}
 		return map[string]any{
-			"config":       c,
-			"draft":        draftCfg,
-			"draftNotes":   draftNotes,
-			"revision":     rev,
-			"platform":     runtime.GOOS + " / " + runtime.GOARCH,
-			"panelVersion": strings.TrimSpace(panelVersion),
-			"version":      ver,
-			"running":      running(),
-			"uptime":       time.Since(started).Round(time.Second).String(),
-			"last":         getLast(),
-			"expiry":       expiry(c),
-			"ports":        ports(),
-			"udpPorts":     udpPorts(),
-			"renewal":      renewalLog(),
-			"local":        local,
-			"accessMode":   accessFromEnv().label(),
-			"panelPath":    getPanelPath(),
-			"totpEnabled":  totpSt.Enabled,
-			"task":         getTask(),
+			"config":           c,
+			"draft":            draftCfg,
+			"draftNotes":       draftNotes,
+			"revision":         rev,
+			"platform":         runtime.GOOS + " / " + runtime.GOARCH,
+			"panelVersion":     strings.TrimSpace(panelVersion),
+			"version":          ver,
+			"running":          running(),
+			"uptime":           time.Since(started).Round(time.Second).String(),
+			"last":             getLast(),
+			"expiry":           expiry(c),
+			"ports":            ports(),
+			"udpPorts":         udpPorts(),
+			"renewal":          renewalLog(),
+			"local":            local,
+			"accessMode":       accessFromEnv().label(),
+			"panelPath":        getPanelPath(),
+			"adminUser":        adminUser,
+			"defaultAdminUser": isDefUser,
+			"totpEnabled":      totpSt.Enabled,
+			"task":             getTask(),
 		}, nil
 	case "subscription/get", "subscription/reset":
 		return subscriptionPath(r.URL.Query().Get("id"), op == "subscription/reset")
@@ -764,7 +909,10 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 	case "task":
 		return getTask(), nil
 	case "password":
-		return "ok", changePassword(w, r)
+		_, err := updateCredentials(w, r, true)
+		return "ok", err
+	case "credentials":
+		return updateCredentials(w, r, false)
 	case "settings/path":
 		var in struct{ Path string }
 		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in); err != nil {
@@ -782,7 +930,8 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 		recordAudit(ip, "path", true, "设置面板路径为 "+display)
 		return map[string]string{"panelPath": norm}, nil
 	case "totp/setup":
-		return setupTOTP(r.Host)
+		u, _, _ := adminUsername()
+		return setupTOTP(u, r.Host)
 	case "totp/enable":
 		var in struct{ Code string }
 		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in); err != nil {

@@ -211,10 +211,13 @@ func saveTOTP(st totpState) error {
 	return set("totp", string(b))
 }
 
-func setupTOTP(host string) (map[string]any, error) {
-	account := host
+func setupTOTP(adminUser, host string) (map[string]any, error) {
+	account := strings.TrimSpace(adminUser)
 	if account == "" {
-		account = "admin"
+		account = defaultAdminUser
+	}
+	if h := strings.TrimSpace(host); h != "" {
+		account += "@" + h
 	}
 	secret := generateTOTPSecret()
 	uri := totpURI(account, secret)

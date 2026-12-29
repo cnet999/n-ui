@@ -78,9 +78,14 @@ visudo -cf /etc/sudoers.d/navie.tmp
 mv /etc/sudoers.d/navie.tmp /etc/sudoers.d/navie
 systemctl daemon-reload
 if [[ ! -s /var/lib/navie/panel.db ]]; then
+  admin_user="adm_$(openssl rand -hex 3)"
   pw=$(openssl rand -hex 16)
-  printf '%s' "$pw" | runuser -u navie -- env NAVIE_HOME=/var/lib/navie /usr/local/lib/navie/panel reset
-  echo "初始管理员口令（请立即保存） $pw"
+  printf '%s' "$pw" | runuser -u navie -- env NAVIE_HOME=/var/lib/navie /usr/local/lib/navie/panel reset -u "$admin_user"
+  echo "初始管理员用户名（请立即保存） $admin_user"
+  echo "初始管理员口令（请立即保存）   $pw"
+else
+  cur_user=$(runuser -u navie -- env NAVIE_HOME=/var/lib/navie /usr/local/lib/navie/panel user 2>/dev/null || echo 'admin')
+  echo "保留现有数据库，当前管理员用户名：$cur_user（可在「面板设置」或运行 sudo navie reset 修改）"
 fi
 chmod 0600 /var/lib/navie/panel.db
 chmod 0600 /var/lib/navie/panel.db-wal /var/lib/navie/panel.db-shm 2>/dev/null || true

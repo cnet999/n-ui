@@ -316,7 +316,7 @@ func TestExportOversizedQRDoesNotBlockURIOrJSON(t *testing.T) {
 
 	h := routes()
 	lw := httptest.NewRecorder()
-	lreq := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/login", strings.NewReader(`{"Password":"test-password"}`))
+	lreq := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/login", strings.NewReader(`{"Username":"admin","Password":"test-password"}`))
 	lreq.Header.Set("X-Navie", "1")
 	h.ServeHTTP(lw, lreq)
 	cookie := lw.Result().Cookies()[0]
@@ -380,7 +380,7 @@ func TestTOTPRFC6238AndLoginFlow(t *testing.T) {
 		return w
 	}
 
-	lw := call("login", `{"Password":"admin-password-123"}`, nil)
+	lw := call("login", `{"Username":"admin","Password":"admin-password-123"}`, nil)
 	if lw.Code != 200 {
 		t.Fatalf("initial login failed: %d", lw.Code)
 	}
@@ -411,14 +411,14 @@ func TestTOTPRFC6238AndLoginFlow(t *testing.T) {
 	if ew := call("totp/enable", `{"Code":"`+curCode+`"}`, cookie); ew.Code != 200 {
 		t.Fatalf("totp/enable failed: %d %s", ew.Code, ew.Body.String())
 	}
-	n1 := call("login", `{"Password":"admin-password-123"}`, nil)
+	n1 := call("login", `{"Username":"admin","Password":"admin-password-123"}`, nil)
 	if n1.Code != 200 || !strings.Contains(n1.Body.String(), `"needTotp":true`) || len(n1.Result().Cookies()) != 0 {
 		t.Fatalf("expected needTotp response without cookie, got %d %s", n1.Code, n1.Body.String())
 	}
-	if n2 := call("login", `{"Password":"admin-password-123","Code":"999999"}`, nil); n2.Code != 400 && curCode != "999999" {
+	if n2 := call("login", `{"Username":"admin","Password":"admin-password-123","Code":"999999"}`, nil); n2.Code != 400 && curCode != "999999" {
 		t.Fatalf("expected wrong TOTP rejected, got %d", n2.Code)
 	}
-	n3 := call("login", `{"Password":"admin-password-123","Code":"`+curCode+`"}`, nil)
+	n3 := call("login", `{"Username":"admin","Password":"admin-password-123","Code":"`+curCode+`"}`, nil)
 	if n3.Code != 200 || len(n3.Result().Cookies()) != 1 {
 		t.Fatalf("expected 2FA login success, got %d %s", n3.Code, n3.Body.String())
 	}
@@ -464,7 +464,7 @@ func TestCustomPanelPathRouting(t *testing.T) {
 	if w3.Code != 200 || !strings.Contains(w3.Body.String(), "assets/") {
 		t.Fatalf("expected 200 HTML under prefix, got %d", w3.Code)
 	}
-	req := httptest.NewRequest("POST", "http://127.0.0.1:7891/secret-panel/api/login", strings.NewReader(`{"Password":"admin-password-123"}`))
+	req := httptest.NewRequest("POST", "http://127.0.0.1:7891/secret-panel/api/login", strings.NewReader(`{"Username":"admin","Password":"admin-password-123"}`))
 	req.Header.Set("X-Navie", "1")
 	w4 := httptest.NewRecorder()
 	h.ServeHTTP(w4, req)

@@ -142,7 +142,8 @@ func TestSessions(t *testing.T) {
 	set("config", string(b))
 	call("state", "", 401)
 	call("login", "{}", 400)
-	call("login", `{"Password":"test-password"}`, 200)
+	call("login", `{"Username":"wronguser","Password":"test-password"}`, 400)
+	call("login", `{"Username":"admin","Password":"test-password"}`, 200)
 	call("state", "", 200)
 	call("export?name=a", "", 200)
 	call("export?name=a&proto=quic", "", 200)
@@ -180,25 +181,30 @@ func TestLoginRateLimitPerIPAndPasswordChange(t *testing.T) {
 		return w
 	}
 
-	// Exhaust 8 failures from IP A.
+	// Exhaust 8 failures from IP A (mix of wrong username and wrong password must yield identical error).
 	for i := 0; i < 8; i++ {
-		if w := post("login", `{"Password":"wrong"}`, "192.0.2.10", nil); w.Code != 400 {
-			t.Fatalf("attempt %d: %d", i, w.Code)
+		body := `{"Username":"admin","Password":"wrong"}`
+		if i%2 == 1 {
+			body = `{"Username":"nonexistent","Password":"initial-password"}`
+		}
+		w := post("login", body, "192.0.2.10", nil)
+		if w.Code != 400 || !strings.Contains(w.Body.String(), "用户名或口令错误") {
+			t.Fatalf("attempt %d: %d %s", i, w.Code, w.Body.String())
 		}
 	}
 	// IP A is now locked out.
-	if w := post("login", `{"Password":"initial-password"}`, "192.0.2.10", nil); w.Code != 400 || !strings.Contains(w.Body.String(), "登录尝试过多") {
+	if w := post("login", `{"Username":"admin","Password":"initial-password"}`, "192.0.2.10", nil); w.Code != 400 || !strings.Contains(w.Body.String(), "登录尝试过多") {
 		t.Fatalf("expected IP A lockout, got %d %s", w.Code, w.Body.String())
 	}
-	// IP B must still be able to log in.
-	w1 := post("login", `{"Password":"initial-password"}`, "192.0.2.20", nil)
+	// IP B must still be able to log in with legacy default username "admin".
+	w1 := post("login", `{"Username":"admin","Password":"initial-password"}`, "192.0.2.20", nil)
 	if w1.Code != 200 {
 		t.Fatalf("IP B blocked by IP A failures: %d %s", w1.Code, w1.Body.String())
 	}
 	cookieB1 := w1.Result().Cookies()[0]
 
 	// Create a second session from IP C.
-	w2 := post("login", `{"Password":"initial-password"}`, "192.0.2.30", nil)
+	w2 := post("login", `{"Username":"admin","Password":"initial-password"}`, "192.0.2.30", nil)
 	if w2.Code != 200 {
 		t.Fatalf("IP C login failed: %d", w2.Code)
 	}
@@ -210,7 +216,7 @@ func TestLoginRateLimitPerIPAndPasswordChange(t *testing.T) {
 		t.Fatalf("oversized login: %d", w.Code)
 	}
 
-	// Change password using IP B's session.
+	// Change password via legacy /api/password endpoint.
 	if w := post("password", `{"Current":"wrong","Next":"brand-new-password-123"}`, "192.0.2.20", cookieB1); w.Code != 400 {
 		t.Fatalf("wrong current pwd should fail: %d", w.Code)
 	}
@@ -230,9 +236,34 @@ func TestLoginRateLimitPerIPAndPasswordChange(t *testing.T) {
 	if w := post("state", "", "192.0.2.20", newCookieB); w.Code != 200 {
 		t.Fatalf("expected rotated session valid, got %d", w.Code)
 	}
-	// New password works for fresh login.
-	if w := post("login", `{"Password":"brand-new-password-123"}`, "192.0.2.30", nil); w.Code != 200 {
+	// New password works for fresh login with default username "admin".
+	if w := post("login", `{"Username":"admin","Password":"brand-new-password-123"}`, "192.0.2.30", nil); w.Code != 200 {
 		t.Fatalf("login with new password failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// Test /api/credentials: invalid username rejected, no-op rejected, username-only update, combined update.
+	if w := post("credentials", `{"Current":"brand-new-password-123","Username":"ab"}`, "192.0.2.20", newCookieB); w.Code != 400 {
+		t.Fatalf("too-short username should fail: %d", w.Code)
+	}
+	if w := post("credentials", `{"Current":"brand-new-password-123","Username":"admin"}`, "192.0.2.20", newCookieB); w.Code != 400 {
+		t.Fatalf("unchanged credentials should fail: %d", w.Code)
+	}
+	wu := post("credentials", `{"Current":"brand-new-password-123","Username":"ops_lead"}`, "192.0.2.20", newCookieB)
+	if wu.Code != 200 || len(wu.Result().Cookies()) != 1 || !strings.Contains(wu.Body.String(), `"adminUser":"ops_lead"`) {
+		t.Fatalf("username-only update failed: %d %s", wu.Code, wu.Body.String())
+	}
+	cookieB2 := wu.Result().Cookies()[0]
+	// Old username "admin" must now be rejected.
+	if w := post("login", `{"Username":"admin","Password":"brand-new-password-123"}`, "192.0.2.31", nil); w.Code != 400 {
+		t.Fatalf("old username should fail: %d", w.Code)
+	}
+	// Combined username + password update.
+	wb := post("credentials", `{"Current":"brand-new-password-123","Username":"root.panel","Next":"final-super-password-99"}`, "192.0.2.20", cookieB2)
+	if wb.Code != 200 || len(wb.Result().Cookies()) != 1 || !strings.Contains(wb.Body.String(), `"passwordChanged":true`) {
+		t.Fatalf("combined credentials update failed: %d %s", wb.Code, wb.Body.String())
+	}
+	if w := post("login", `{"Username":"root.panel","Password":"final-super-password-99"}`, "192.0.2.32", nil); w.Code != 200 {
+		t.Fatalf("login with new username+password failed: %d %s", w.Code, w.Body.String())
 	}
 }
 
@@ -258,7 +289,7 @@ func TestAccountRenamePreservesPassword(t *testing.T) {
 	set("config", string(b))
 
 	h := routes()
-	loginReq := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/login", strings.NewReader(`{"Password":"test-password"}`))
+	loginReq := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/login", strings.NewReader(`{"Username":"admin","Password":"test-password"}`))
 	loginReq.Header.Set("X-Navie", "1")
 	lw := httptest.NewRecorder()
 	h.ServeHTTP(lw, loginReq)
@@ -467,7 +498,7 @@ func TestAsyncTaskNonBlocking(t *testing.T) {
 	set("admin", string(pw))
 	h := routes()
 
-	loginReq := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/login", strings.NewReader(`{"Password":"test-password"}`))
+	loginReq := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/login", strings.NewReader(`{"Username":"admin","Password":"test-password"}`))
 	loginReq.Header.Set("X-Navie", "1")
 	lw := httptest.NewRecorder()
 	h.ServeHTTP(lw, loginReq)
@@ -590,7 +621,7 @@ func TestUploadHTMLSite(t *testing.T) {
 
 	// Verify HTTP endpoint /api/bundle?type=html end-to-end.
 	h := routes()
-	lreq := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/login", strings.NewReader(`{"Password":"test-password"}`))
+	lreq := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/login", strings.NewReader(`{"Username":"admin","Password":"test-password"}`))
 	lreq.Header.Set("X-Navie", "1")
 	lw := httptest.NewRecorder()
 	h.ServeHTTP(lw, lreq)

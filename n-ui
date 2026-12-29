@@ -43,6 +43,18 @@ manage_core() {
   esac
 }
 
+manage_credentials() {
+  echo "  当前管理员用户名：$("$navie_bin" user 2>/dev/null || echo 'admin')"
+  echo '  1  重置管理员用户名与口令'
+  echo '  2  仅修改管理员用户名'
+  echo '  0  返回'
+  read -rp '选择 > ' sub || return 0
+  case "$sub" in
+    1) "$navie_bin" reset ;;
+    2) "$navie_bin" reset-user ;;
+  esac
+}
+
 while true; do
   echo
   echo '========================================'
@@ -54,7 +66,7 @@ while true; do
   echo '  2. 设置面板访问入口（本机 / 反代 / IP / HTTPS）'
   echo '  3. 启动 / 停止 / 重启 面板服务'
   echo '  4. 启动 / 停止 / 重启 代理核心'
-  echo '  5. 重置管理员口令'
+  echo '  5. 重置管理员用户名 / 口令'
   echo '  6. 关闭两步验证（2FA 紧急解锁）'
   echo '  7. 重置面板访问路径为 /（路径紧急恢复）'
   echo '  8. 安装 / 更新工具链（acme.sh 与 Go）'
@@ -68,7 +80,7 @@ while true; do
     2) "$navie_bin" access || true; pause ;;
     3) manage_panel || true; pause ;;
     4) manage_core || true; pause ;;
-    5) "$navie_bin" reset || true; pause ;;
+    5) manage_credentials || true; pause ;;
     6)
       read -rp '确认关闭两步验证？请输入 YES 确认 > ' ok || true
       if [[ $ok == YES ]]; then "$navie_bin" reset-2fa; else echo '已取消'; fi

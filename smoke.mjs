@@ -8,43 +8,57 @@ import { tmpdir } from 'node:os'
 
 const dir = mkdtempSync(resolve(tmpdir(), 'navie-test-'))
 const bin = resolve(process.argv[2] || 'navie.exe')
+const initUser = 'adm_init01'
+const nextUser = 'ops_admin9'
 const pwd = randomBytes(16).toString('hex')
 const nextPwd = randomBytes(16).toString('hex')
 const env = { ...process.env, NAVIE_HOME: dir, NAVIE_ADDR: '127.0.0.1:17891' }
-execFileSync(bin, ['reset'], { env, input: pwd })
+execFileSync(bin, ['reset', '-u', initUser], { env, input: pwd })
+assert.equal(execFileSync(bin, ['user'], { env }).toString().trim(), initUser)
 const proc = spawn(bin, [], { env, windowsHide: true })
 let browser
 try {
   await new Promise((ok, no) => { proc.stderr.once('data', ok); proc.once('exit', no) })
   browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrome', headless: true })
-  const page = await browser.newPage()
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
   const errors = []
   page.on('pageerror', e => errors.push(e.message))
   page.setDefaultTimeout(5000)
 
   await page.goto('http://127.0.0.1:17891/')
-  // Verify login background gradient switcher and dark/light mode toggle before login.
-  await page.getByRole('button', { name: '换个背景' }).click()
-  assert.equal(await page.locator('.entry').getAttribute('data-gradient'), '1')
+  // Verify dark/light mode toggle before login.
   await page.getByRole('button', { name: '深色模式', exact: true }).click()
   assert.equal(await page.evaluate(() => document.documentElement.getAttribute('data-darkmode')), 'true')
   await page.getByRole('button', { name: '浅色模式', exact: true }).click()
   assert.equal(await page.evaluate(() => document.documentElement.getAttribute('data-darkmode')), 'false')
 
-  await page.locator('input').fill(pwd)
   const click = name => page.getByRole('button', { name, exact: true }).click()
+
+  // Wrong username rejected with generic error and username preserved.
+  await page.getByLabel('管理员用户名').fill('wrong_user')
+  await page.getByLabel('管理员密码').fill(pwd)
+  await click('登录')
+  await page.getByText('用户名或口令错误').waitFor()
+  assert.equal(await page.getByLabel('管理员用户名').inputValue(), 'wrong_user')
+
+  // Correct username + password login succeeds.
+  await page.getByLabel('管理员用户名').fill(initUser)
+  await page.getByLabel('管理员密码').fill(pwd)
   await click('登录')
   await page.locator('.hero').waitFor()
-  await page.locator('.line', { hasText: '面板版本' }).getByText('1.3.4').waitFor()
+  await page.locator('.line', { hasText: '面板版本' }).getByText('1.4.0').waitFor()
+  await page.locator('.line', { hasText: '管理员账号' }).getByText(initUser).waitFor()
   await page.locator('.line', { hasText: 'UDP 端口 (QUIC)' }).waitFor()
+
   // Verify desktop sidebar collapse & expand toggle.
   await page.getByRole('button', { name: '折叠侧边栏', exact: true }).click()
   assert.equal(await page.evaluate(() => document.documentElement.getAttribute('data-sidebar')), 'collapsed')
   await page.getByRole('button', { name: '展开侧边栏', exact: true }).click()
   assert.equal(await page.evaluate(() => document.documentElement.getAttribute('data-sidebar')), null)
+
   // Verify the arrow icon inside the hero button is sized like an icon and does not overlap text.
-  const heroBtn = page.locator('.hero button')
-  const heroSvg = page.locator('.hero button svg')
+  const heroBtn = page.locator('.hero button.primary')
+  const heroSvg = page.locator('.hero button.primary svg')
   const btnBox = await heroBtn.boundingBox()
   const svgBox = await heroSvg.boundingBox()
   assert(btnBox && svgBox, 'missing hero button or arrow icon box')
@@ -57,7 +71,7 @@ try {
   await click('添加账号')
   await page.getByLabel('用户名').fill('draftuser')
   await click('面板设置')
-  await page.getByText('口令登录成功').waitFor()
+  await page.getByText(`用户 ${initUser} 登录成功`).waitFor()
   await click('保存面板路径')
   await page.getByText('面板路径已更新为 /').waitFor()
   await click('代理与账号')
@@ -71,20 +85,21 @@ try {
   await click('取消')
 
   page.once('dialog', d => d.accept())
-  await page.getByPlaceholder('/panel-abc/').fill('/panel-v13/')
+  await page.getByPlaceholder('/panel-abc/').fill('/panel-v14/')
   await click('保存面板路径')
-  await page.waitForURL('http://127.0.0.1:17891/panel-v13/')
+  await page.waitForURL('http://127.0.0.1:17891/panel-v14/')
   await page.locator('.hero').waitFor()
   const rootResp = await page.request.get('http://127.0.0.1:17891/')
   assert.equal(rootResp.status(), 404)
 
-  // Change admin password under the custom path.
+  // Update BOTH admin login username AND password inside Panel Settings.
   await click('面板设置')
-  await page.getByLabel('当前口令').fill(pwd)
-  await page.getByLabel('新口令 · 12–72 位').fill(nextPwd)
-  await page.getByLabel('确认新口令').fill(nextPwd)
-  await click('更新口令')
-  await page.getByText('管理员口令已更新，其他登录会话已注销').waitFor()
+  await page.getByLabel(/管理员用户名/).fill(nextUser)
+  await page.getByLabel(/当前登录密码/).fill(pwd)
+  await page.getByLabel(/新登录密码/).fill(nextPwd)
+  await page.getByLabel('确认新密码').fill(nextPwd)
+  await click('保存登录凭据')
+  await page.getByText(`已更新管理员用户名（${nextUser}）与登录密码，其他登录会话已注销`).waitFor()
 
   // Test Proxy & Accounts + QUIC toggle + password visibility.
   await click('代理与账号')
@@ -128,12 +143,14 @@ try {
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), name + ' overflow')
   }
 
-  // Logout and re-login under custom path with new password.
+  // Logout and re-login under custom path with NEW username + NEW password.
   await click('退出登录')
-  await page.getByLabel('管理员口令').waitFor()
-  await page.locator('input').fill(nextPwd)
+  await page.getByLabel('管理员用户名').waitFor()
+  await page.getByLabel('管理员用户名').fill(nextUser)
+  await page.getByLabel('管理员密码').fill(nextPwd)
   await click('登录')
   await page.locator('.hero').waitFor()
+  await page.locator('.line', { hasText: '管理员账号' }).getByText(nextUser).waitFor()
   assert.deepEqual(errors, [])
   console.log('Browser smoke passed')
 } finally {

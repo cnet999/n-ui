@@ -90,15 +90,33 @@ switch_access() {
 case "${1:-help}" in
   version) /usr/local/lib/navie/panel version ;;
   path) as_panel /usr/local/lib/navie/panel path ;;
+  user) as_panel /usr/local/lib/navie/panel user ;;
   status)
     echo "面板版本 $(/usr/local/lib/navie/panel version)"
+    echo "管理员账号 $(as_panel /usr/local/lib/navie/panel user 2>/dev/null || echo 'admin')"
     show_access
     echo "面板 $(systemctl is-active navie.service || true) · 核心 $(systemctl is-active navie-core.service || true)"
     ;;
   reset)
+    cur_user=$(as_panel /usr/local/lib/navie/panel user 2>/dev/null || echo 'admin')
+    read -rp "新管理员用户名（3–32 位，回车保持当前 $cur_user） " new_user
     read -rsp '新管理员口令（12–72 字节） ' pwd
     echo
-    printf '%s' "$pwd" | as_panel /usr/local/lib/navie/panel reset
+    if [[ -n $new_user ]]; then
+      printf '%s' "$pwd" | as_panel /usr/local/lib/navie/panel reset -u "$new_user"
+    else
+      printf '%s' "$pwd" | as_panel /usr/local/lib/navie/panel reset
+    fi
+    systemctl restart navie.service
+    echo "已更新管理员凭据，当前用户名：$(as_panel /usr/local/lib/navie/panel user)"
+    ;;
+  reset-user)
+    new_user=${2:-}
+    if [[ -z $new_user ]]; then
+      cur_user=$(as_panel /usr/local/lib/navie/panel user 2>/dev/null || echo 'admin')
+      read -rp "新管理员用户名（当前 $cur_user，3–32 位） " new_user
+    fi
+    as_panel /usr/local/lib/navie/panel reset-user "$new_user"
     systemctl restart navie.service
     ;;
   reset-2fa)
@@ -169,6 +187,6 @@ case "${1:-help}" in
   *)
     echo 'sudo n-ui          交互式管理菜单'
     echo 'sudo navie access  交互设置面板入口'
-    echo 'navie version | status | path | reset | reset-2fa | reset-path | local [端口] [trust] | ip 网卡IP [端口] [访问IP] | proxy 域名[:外部端口] [本机端口] [trust] | public 端口 域名或IP 证书路径 私钥路径 | tools | update | logs | start | stop | restart | core-start | core-stop | core-restart'
+    echo 'navie version | status | user | path | reset | reset-user [用户名] | reset-2fa | reset-path | local [端口] [trust] | ip 网卡IP [端口] [访问IP] | proxy 域名[:外部端口] [本机端口] [trust] | public 端口 域名或IP 证书路径 私钥路径 | tools | update | logs | start | stop | restart | core-start | core-stop | core-restart'
     ;;
 esac

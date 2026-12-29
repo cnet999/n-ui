@@ -35,6 +35,10 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   RotateCcw,
+  User as UserIcon,
+  CheckCircle2,
+  AlertCircle,
+  Link2,
 } from "lucide-vue-next";
 
 type User = {
@@ -80,11 +84,14 @@ type ThemeMode = "auto" | "light" | "dark";
 
 const tabs = ["概览", "代理与账号", "网站部署", "证书管理", "核心管理", "面板设置"];
 const icons = [LayoutDashboard, Users, Globe2, ShieldCheck, Cpu, Settings];
-const plainRemote =
-  location.protocol === "http:" &&
-  !["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
+const isLoopbackHost = ["127.0.0.1", "localhost", "[::1]"].includes(
+  location.hostname,
+);
+const plainRemote = location.protocol === "http:" && !isLoopbackHost;
+const isSecureContextUI = location.protocol === "https:";
 
 const page = ref(0),
+  loginUsername = ref(""),
   password = ref(""),
   loginPwdShown = ref(false),
   totpCode = ref(""),
@@ -96,11 +103,10 @@ const page = ref(0),
   failed = ref(false),
   task = ref<TaskStatus | null>(null);
 
-// MaoFan-inspired theme system: auto-follow system light/dark, collapsible mini-rail, login gradient preset
+// Theme & collapsible rail preferences
 const themeMode = ref<ThemeMode>("auto");
 const isDark = ref(false);
 const sidebarCollapsed = ref(false);
-const loginGrad = ref(0);
 
 function getSysDark(): boolean {
   try {
@@ -152,13 +158,6 @@ function toggleSidebar() {
   } catch {}
 }
 
-function cycleGradient() {
-  loginGrad.value = (loginGrad.value + 1) % 4;
-  try {
-    localStorage.setItem("nui-login-grad", String(loginGrad.value));
-  } catch {}
-}
-
 let sysDarkQuery: MediaQueryList | null = null;
 const onSysThemeChange = () => {
   if (themeMode.value === "auto") applyThemeMode("auto");
@@ -167,9 +166,12 @@ const onVisChange = () => {
   if (!document.hidden) onSysThemeChange();
 };
 
-const currentPwd = ref(""),
+// Credentials & panel settings state
+const adminUserInput = ref(""),
+  currentPwd = ref(""),
   nextPwd = ref(""),
   confirmPwd = ref(""),
+  credPwdShown = ref(false),
   panelPathInput = ref(""),
   totpSetup = ref<{ secret: string; uri: string; qr: string[] } | null>(null),
   totpEnableCode = ref(""),
@@ -179,9 +181,17 @@ const currentPwd = ref(""),
   backupInput = ref<HTMLInputElement>(),
   audits = ref<AuditEntry[]>([]);
 
-const editorRevision = ref('');
-const editorBaseline = ref('');
-const subscription = ref<{id: string; url: string} | null>(null);
+const editorRevision = ref("");
+const editorBaseline = ref("");
+
+// Inline Clash subscription drawer (zero native window.prompt)
+const subscription = ref<{
+  id: string;
+  url: string;
+  needOrigin?: boolean;
+  originInput?: string;
+  rotatePending?: boolean;
+} | null>(null);
 const exportBox = ref<ExportData | null>(null);
 
 const provider = ref("cf"),
@@ -234,6 +244,22 @@ function stopPoll() {
   }
 }
 
+let noticeTimer: ReturnType<typeof setTimeout> | null = null;
+function setFeedback(msg: string, isErr = false) {
+  if (noticeTimer !== null) {
+    clearTimeout(noticeTimer);
+    noticeTimer = null;
+  }
+  notice.value = msg;
+  failed.value = isErr;
+  if (msg && !isErr && state.value) {
+    noticeTimer = setTimeout(() => {
+      if (!failed.value && notice.value === msg) notice.value = "";
+      noticeTimer = null;
+    }, 6000);
+  }
+}
+
 const dirty = computed(
   () =>
     state.value &&
@@ -241,8 +267,10 @@ const dirty = computed(
       JSON.stringify(c.value) !== editorBaseline.value ||
       c.value.Accounts?.some((a: User) => !a.ID)),
 );
+
 const active = (a: User) =>
   a.Enabled && (!a.Expires || Date.parse(a.Expires) > Date.now());
+
 const activeCount = computed(() =>
   Array.isArray(state.value?.config?.Accounts)
     ? state.value.config.Accounts.filter(active).length
@@ -253,9 +281,19 @@ const totalCount = computed(() =>
     ? state.value.config.Accounts.length
     : 0,
 );
+const activeRatio = computed(() =>
+  totalCount.value > 0
+    ? Math.round((activeCount.value / totalCount.value) * 100)
+    : 0,
+);
+
 const days = computed(() => {
   if (!state.value?.expiry) return NaN;
   return Math.floor((Date.parse(state.value.expiry) - Date.now()) / 86400000);
+});
+const certRatio = computed(() => {
+  if (Number.isNaN(days.value)) return 0;
+  return Math.max(0, Math.min(100, Math.round((days.value / 90) * 100)));
 });
 const certBadgeClass = computed(() => {
   if (!state.value?.expiry) return "muted";
@@ -273,6 +311,97 @@ const coreStatusText = computed(() => {
   if (state.value?.version) return "已停止";
   return "未安装";
 });
+
+const portSummary = computed(() => {
+  const tcp = Object.values(state.value?.ports || {}) as boolean[];
+  const udp = Object.values(state.value?.udpPorts || {}) as boolean[];
+  const all = [...tcp, ...udp];
+  const free = all.filter(Boolean).length;
+  return { free, total: all.length };
+});
+
+// Actionable security & readiness checklist for Overview right column (100% real state)
+const readinessChecks = computed(() => {
+  if (!state.value) return [];
+  return [
+    {
+      label: "代理核心已安装并运行",
+      ok: !!state.value.running,
+      hint: state.value.running
+        ? state.value.version || "运行正常"
+        : state.value.version
+          ? "核心已安装但未启动"
+          : "请先安装核心",
+      action: state.value.version ? "管理核心" : "去安装",
+      tab: 4,
+    },
+    {
+      label: "代理域名与有效账号",
+      ok: !!state.value.config?.Domain && activeCount.value > 0,
+      hint:
+        state.value.config?.Domain && activeCount.value > 0
+          ? `${state.value.config.Domain} · ${activeCount.value} 个有效账号`
+          : "需配置域名并启用至少 1 个账号",
+      action: "去配置",
+      tab: 1,
+    },
+    {
+      label: "自定义管理员用户名",
+      ok: !state.value.defaultAdminUser,
+      hint: state.value.defaultAdminUser
+        ? "当前仍为默认用户名 admin，建议立即更改"
+        : `当前账号 ${state.value.adminUser}`,
+      action: "去修改",
+      tab: 5,
+    },
+    {
+      label: "两步验证（2FA / TOTP）",
+      ok: !!state.value.totpEnabled,
+      hint: state.value.totpEnabled
+        ? "登录需验证 6 位动态码"
+        : "建议开启以抵御凭据泄露",
+      action: "去开启",
+      tab: 5,
+    },
+    {
+      label: "自定义面板访问路径",
+      ok: !!state.value.panelPath && state.value.panelPath !== "/",
+      hint:
+        state.value.panelPath && state.value.panelPath !== "/"
+          ? state.value.panelPath
+          : "当前为根路径 /，可自定义前缀隐藏入口",
+      action: "去设置",
+      tab: 5,
+    },
+  ];
+});
+
+// Inline validation for admin credentials form
+const adminUserValid = computed(() =>
+  /^[a-zA-Z0-9_.-]{3,32}$/.test(adminUserInput.value.trim()),
+);
+const adminUserChanged = computed(
+  () =>
+    !!state.value &&
+    adminUserInput.value.trim() !== (state.value.adminUser || "admin"),
+);
+const nextPwdBytes = computed(() => new TextEncoder().encode(nextPwd.value).length);
+const nextPwdValid = computed(
+  () =>
+    !nextPwd.value || (nextPwdBytes.value >= 12 && nextPwdBytes.value <= 72),
+);
+const confirmPwdMatch = computed(
+  () => !nextPwd.value || nextPwd.value === confirmPwd.value,
+);
+const canSubmitCredentials = computed(() => {
+  if (!currentPwd.value) return false;
+  if (!adminUserChanged.value && !nextPwd.value) return false;
+  if (adminUserChanged.value && !adminUserValid.value) return false;
+  if (nextPwd.value && (!nextPwdValid.value || !confirmPwdMatch.value))
+    return false;
+  return true;
+});
+
 const file = (e: Event) => (e.target as HTMLInputElement).files?.[0];
 
 function qrRects(rows: string[]) {
@@ -303,18 +432,16 @@ async function api(op: string, body: any = {}) {
 async function job(label: string, fn: () => Promise<any>, msg = "") {
   if (busy.value) return;
   busy.value = label;
-  notice.value = "";
-  failed.value = false;
+  setFeedback("", false);
   try {
     const out = await fn();
     if (typeof out === "string" && out) {
-      notice.value = out;
+      setFeedback(out, false);
     } else if (msg) {
-      notice.value = msg;
+      setFeedback(msg, false);
     }
   } catch (e: any) {
-    notice.value = e.message;
-    failed.value = true;
+    setFeedback(e.message, true);
   } finally {
     busy.value = "";
   }
@@ -334,26 +461,23 @@ function schedulePoll(watchedId: string) {
         return;
       }
       if (t.error) {
-        failed.value = true;
-        notice.value = t.error;
+        setFeedback(t.error, true);
         return;
       }
-      failed.value = false;
       if (t.op === "dns" && t.result) {
         c.value.Chain = t.result.Chain;
         c.value.Key = t.result.Key;
         c.value.Cert = "file";
         keys.value = {};
-        notice.value = "证书已签发就绪，请点击「保存并应用」";
+        setFeedback("证书已签发就绪，请点击「保存并应用」", false);
       } else if (t.op === "install") {
-        state.value = await api("state");
-        notice.value = "核心已安装";
+        await syncMeta();
+        setFeedback("核心已安装", false);
       } else {
-        notice.value = "后台任务已完成";
+        setFeedback("后台任务已完成", false);
       }
     } catch (e: any) {
-      failed.value = true;
-      notice.value = e.message;
+      setFeedback(e.message, true);
     }
   }, 1500);
 }
@@ -367,6 +491,7 @@ async function loadAudit() {
 async function syncMeta() {
   state.value = await api("state");
   panelPathInput.value = state.value.panelPath || "/";
+  adminUserInput.value = state.value.adminUser || "admin";
   task.value = state.value.task || null;
   if (task.value?.running) {
     schedulePoll(task.value.id);
@@ -391,7 +516,7 @@ function discardDraft() {
   job(
     "放弃草稿",
     async () => {
-      await api("draft/discard", {Revision: editorRevision.value});
+      await api("draft/discard", { Revision: editorRevision.value });
       await load();
     },
     "已放弃草稿，当前线上配置未受影响",
@@ -406,6 +531,15 @@ function refresh() {
   if (!dirty.value || confirm("放弃未应用的更改？")) job("刷新", load);
 }
 
+function onKeydown(e: KeyboardEvent) {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+    if (state.value && dirty.value && !busy.value) {
+      e.preventDefault();
+      apply();
+    }
+  }
+}
+
 onMounted(async () => {
   try {
     const savedMode = localStorage.getItem("nui-theme-mode") as ThemeMode | null;
@@ -414,10 +548,6 @@ onMounted(async () => {
     if (sidebarCollapsed.value) {
       document.documentElement.setAttribute("data-sidebar", "collapsed");
     }
-    const savedGrad = Number(localStorage.getItem("nui-login-grad"));
-    if (Number.isInteger(savedGrad) && savedGrad >= 0 && savedGrad < 4) {
-      loginGrad.value = savedGrad;
-    }
   } catch {
     applyThemeMode("auto");
   }
@@ -425,6 +555,7 @@ onMounted(async () => {
   sysDarkQuery?.addEventListener?.("change", onSysThemeChange);
   document.addEventListener("visibilitychange", onVisChange);
   window.addEventListener("focus", onSysThemeChange);
+  window.addEventListener("keydown", onKeydown);
   try {
     await load();
   } catch {}
@@ -432,14 +563,17 @@ onMounted(async () => {
 
 onUnmounted(() => {
   stopPoll();
+  if (noticeTimer !== null) clearTimeout(noticeTimer);
   sysDarkQuery?.removeEventListener?.("change", onSysThemeChange);
   document.removeEventListener("visibilitychange", onVisChange);
   window.removeEventListener("focus", onSysThemeChange);
+  window.removeEventListener("keydown", onKeydown);
 });
 
 function login() {
   job("登录", async () => {
     const res = await api("login", {
+      Username: loginUsername.value.trim(),
       Password: password.value,
       Code: totpCode.value.trim(),
     });
@@ -463,27 +597,40 @@ function logout() {
   });
 }
 
-function updatePassword() {
-  job(
-    "修改口令",
-    async () => {
-      if (nextPwd.value.length < 12 || nextPwd.value.length > 72) {
-        throw Error("新口令须为 12–72 位");
-      }
-      if (nextPwd.value !== confirmPwd.value) {
-        throw Error("两次输入的新口令不一致");
-      }
-      await api("password", {
-        Current: currentPwd.value,
-        Next: nextPwd.value,
-      });
-      currentPwd.value = "";
-      nextPwd.value = "";
-      confirmPwd.value = "";
-      await loadAudit();
-    },
-    "管理员口令已更新，其他登录会话已注销",
-  );
+function saveCredentials() {
+  job("更新登录凭据", async () => {
+    if (!currentPwd.value) throw Error("请输入当前登录密码");
+    const nextUser = adminUserInput.value.trim();
+    const uChanged = nextUser !== (state.value?.adminUser || "admin");
+    if (uChanged && !adminUserValid.value) {
+      throw Error("管理员用户名须为 3–32 位字母、数字、. _ -");
+    }
+    if (nextPwd.value) {
+      if (!nextPwdValid.value) throw Error("新登录密码须为 12–72 字节");
+      if (!confirmPwdMatch.value) throw Error("两次输入的新密码不一致");
+    }
+    if (!uChanged && !nextPwd.value) {
+      throw Error("请修改用户名或填写新密码后再保存");
+    }
+    const res = await api("credentials", {
+      Current: currentPwd.value,
+      Username: nextUser,
+      Next: nextPwd.value,
+    });
+    currentPwd.value = "";
+    nextPwd.value = "";
+    confirmPwd.value = "";
+    credPwdShown.value = false;
+    await syncMeta();
+    await loadAudit();
+    if (res?.userChanged && res?.passwordChanged) {
+      return `已更新管理员用户名（${res.adminUser}）与登录密码，其他登录会话已注销`;
+    }
+    if (res?.userChanged) {
+      return `已更新管理员用户名为 ${res.adminUser}，其他登录会话已注销`;
+    }
+    return "管理员登录密码已更新，其他登录会话已注销";
+  });
 }
 
 function savePanelPath() {
@@ -567,7 +714,7 @@ function downloadBackup() {
       setTimeout(() => URL.revokeObjectURL(link.href), 1000);
       await loadAudit();
     },
-    "配置备份已下载（包含代理账号口令，不含面板管理员密码）",
+    "配置备份已下载（包含代理账号口令，不含面板管理员凭据）",
   );
 }
 
@@ -601,8 +748,7 @@ function restoreFromBackup() {
 function apply() {
   const port = Number(c.value.Port);
   if (!Number.isInteger(port) || port < 1 || port > 65535 || port === 80) {
-    failed.value = true;
-    notice.value = "请输入 1–65535 之间且不为 80 的有效 HTTPS 端口";
+    setFeedback("请输入 1–65535 之间且不为 80 的有效 HTTPS 端口", true);
     return;
   }
   c.value.Port = port;
@@ -621,7 +767,12 @@ function apply() {
         Revision: editorRevision.value,
       });
       exportBox.value = null;
-      if (res && typeof res === "object" && "panelPath" in res && (res.panelPath || "/") !== location.pathname) {
+      if (
+        res &&
+        typeof res === "object" &&
+        "panelPath" in res &&
+        (res.panelPath || "/") !== location.pathname
+      ) {
         location.assign(res.panelPath || "/");
         return;
       }
@@ -657,35 +808,86 @@ async function copyText(text: string, label = "已复制") {
   if (!text) return;
   try {
     await navigator.clipboard.writeText(text);
-    failed.value = false;
-    notice.value = label;
+    setFeedback(label, false);
   } catch {
-    failed.value = true;
-    notice.value = "复制失败，请手动选中复制";
+    setFeedback("复制失败，请手动选中复制", true);
+  }
+}
+
+function parseExternalOrigin(raw: string): string | null {
+  try {
+    const parsed = new URL(raw.trim());
+    if (
+      parsed.protocol !== "https:" ||
+      parsed.username ||
+      parsed.password ||
+      parsed.pathname !== "/" ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
   }
 }
 
 function manageSubscription(a: User, rotate = false) {
   if (!a.ID) return;
-  let origin = location.origin;
-  if (location.protocol !== 'https:' || ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)) {
-    const external = prompt('请输入客户端可以访问的面板 HTTPS 地址（含外部端口）', '');
-    if (!external) return;
-    try {
-      const parsed = new URL(external);
-      if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) throw new Error();
-      origin = parsed.origin;
-    } catch {
-      failed.value = true;
-      notice.value = '请输入完整 HTTPS 地址，例如 https://panel.example.org:8888';
+  if (location.protocol !== "https:" || isLoopbackHost) {
+    const saved =
+      subscription.value?.id === a.ID && subscription.value.originInput
+        ? subscription.value.originInput
+        : "";
+    if (!saved || !parseExternalOrigin(saved)) {
+      subscription.value = {
+        id: a.ID,
+        url: "",
+        needOrigin: true,
+        originInput: saved,
+        rotatePending: rotate,
+      };
       return;
     }
+    return finishSubscription(a, saved, rotate);
   }
-  if (rotate && !confirm('重置此账号的订阅链接？旧链接会立即失效，已下载的节点仍使用当前账号口令。')) return;
-  job(rotate ? '重置订阅链接' : '复制 Clash 订阅', async () => {
-    const path = await api('subscription/' + (rotate ? 'reset' : 'get') + '?id=' + encodeURIComponent(a.ID!));
-    subscription.value = {id:a.ID!, url:new URL(path, origin).href};
-    await copyText(subscription.value.url, rotate ? '已重置并复制新订阅链接' : '已复制 Clash 订阅链接');
+  return finishSubscription(a, location.origin, rotate);
+}
+
+function finishSubscription(a: User, rawOrigin: string, rotate: boolean) {
+  if (!a.ID) return;
+  const origin = parseExternalOrigin(rawOrigin);
+  if (!origin) {
+    setFeedback("请输入完整 HTTPS 地址，例如 https://panel.example.org:8888", true);
+    return;
+  }
+  if (
+    rotate &&
+    !confirm(
+      "重置此账号的订阅链接？旧链接会立即失效，已下载的节点仍使用当前账号口令。",
+    )
+  ) {
+    return;
+  }
+  job(rotate ? "重置订阅链接" : "生成 Clash 订阅", async () => {
+    const path = await api(
+      "subscription/" +
+        (rotate ? "reset" : "get") +
+        "?id=" +
+        encodeURIComponent(a.ID!),
+    );
+    const url = new URL(path, origin).href;
+    subscription.value = {
+      id: a.ID!,
+      url,
+      needOrigin: false,
+      originInput: origin,
+    };
+    await copyText(
+      url,
+      rotate ? "已重置并复制新订阅链接" : "已复制 Clash 订阅链接",
+    );
   });
 }
 
@@ -714,8 +916,7 @@ function downloadExportJSON() {
   link.download = `${exportBox.value.accountName}-${exportBox.value.proto}.json`;
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
-  failed.value = false;
-  notice.value = "配置包含账号口令，请妥善保管";
+  setFeedback("配置包含账号口令，请妥善保管", false);
 }
 
 function local(t: string) {
@@ -836,29 +1037,52 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
     label,
     async () => {
       await api(op);
-      state.value = await api("state");
+      await syncMeta();
     },
     `核心已${label}`,
   );
 }
 </script>
 <template>
-  <div v-if="!state" class="entry" :data-gradient="loginGrad">
-    <div class="login-bg" aria-hidden="true">
-      <div class="login-gradient"></div>
-      <div class="login-orb orb-1"></div>
-      <div class="login-orb orb-2"></div>
-    </div>
-    <form @submit.prevent="login" class="card login-card">
+  <!-- ==================== Precision Vault Login ==================== -->
+  <div v-if="!state" class="entry">
+    <div class="login-grid-bg" aria-hidden="true"></div>
+
+    <form @submit.prevent="login" class="login-card">
       <div class="login-head">
-        <div class="login-brand">
-          <div class="brand-wordmark">
+        <div class="brand-lockup">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 28 28" fill="none">
+              <rect
+                x="1.5"
+                y="1.5"
+                width="25"
+                height="25"
+                rx="7.5"
+                stroke="currentColor"
+                stroke-width="1.6"
+              />
+              <path
+                d="M9 19V9l10 10V9"
+                stroke="currentColor"
+                stroke-width="2.2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </span>
+          <div class="brand-text">
             <span class="brand-name">n-ui</span>
-            <span class="brand-pill" aria-hidden="true"><i>N</i></span>
+            <span class="login-sub">网关与站点管理控制台</span>
           </div>
-          <span class="login-sub">navie · 现代极简管理面板</span>
         </div>
-        <div class="mode-switch" role="group" aria-label="深浅色切换" :title="themeTitle">
+
+        <div
+          class="mode-switch"
+          role="group"
+          aria-label="深浅色切换"
+          :title="themeTitle"
+        >
           <button
             type="button"
             class="mode-btn"
@@ -868,7 +1092,7 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
             aria-label="浅色模式"
             @click="chooseTheme(false)"
           >
-            <Sun />
+            <Sun aria-hidden="true" />
           </button>
           <button
             type="button"
@@ -879,23 +1103,47 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
             aria-label="深色模式"
             @click="chooseTheme(true)"
           >
-            <Moon />
+            <Moon aria-hidden="true" />
           </button>
         </div>
       </div>
 
       <div v-if="plainRemote" class="login-alert bad" role="alert">
-        <ShieldAlert />
-        <span>当前使用明文 HTTP，仅建议在隔离内网登录，公网请改用 HTTPS。</span>
+        <ShieldAlert aria-hidden="true" />
+        <span>当前为明文 HTTP 连接，仅建议在隔离内网登录，公网请使用 HTTPS。</span>
       </div>
 
-      <div v-if="notice" class="login-alert" :class="{ bad: failed }" role="status">
+      <div
+        v-if="notice"
+        class="login-alert"
+        :class="{ bad: failed }"
+        role="alert"
+      >
+        <AlertCircle v-if="failed" aria-hidden="true" />
+        <ShieldCheck v-else aria-hidden="true" />
         <span>{{ notice }}</span>
       </div>
 
       <div class="login-fields">
         <div class="field-group">
-          <label class="field-label" for="login-pwd">管理员口令</label>
+          <label class="field-label" for="login-user">管理员用户名</label>
+          <div class="input-box">
+            <UserIcon class="input-ico" aria-hidden="true" />
+            <input
+              id="login-user"
+              type="text"
+              autocomplete="username"
+              autocapitalize="off"
+              spellcheck="false"
+              v-model="loginUsername"
+              placeholder="请输入管理员用户名"
+              required
+            />
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="login-pwd">管理员密码</label>
           <div class="input-box">
             <Lock class="input-ico" aria-hidden="true" />
             <input
@@ -903,18 +1151,18 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
               :type="loginPwdShown ? 'text' : 'password'"
               autocomplete="current-password"
               v-model="password"
-              placeholder="请输入本机安装时设置的管理员口令"
-              autofocus
+              placeholder="请输入管理员密码"
               required
             />
             <button
               type="button"
               class="pwd-eye"
-              :title="loginPwdShown ? '隐藏口令' : '显示口令'"
-              :aria-label="loginPwdShown ? '隐藏口令' : '显示口令'"
+              :title="loginPwdShown ? '隐藏密码' : '显示密码'"
+              :aria-label="loginPwdShown ? '隐藏密码' : '显示密码'"
               @click="loginPwdShown = !loginPwdShown"
             >
-              <EyeOff v-if="loginPwdShown" /><Eye v-else />
+              <EyeOff v-if="loginPwdShown" aria-hidden="true" />
+              <Eye v-else aria-hidden="true" />
             </button>
           </div>
         </div>
@@ -925,6 +1173,7 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
             <ShieldCheck class="input-ico" aria-hidden="true" />
             <input
               id="login-totp"
+              class="mono-otp"
               type="text"
               inputmode="numeric"
               autocomplete="one-time-code"
@@ -936,28 +1185,57 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
           </div>
         </div>
 
-        <button class="primary login-submit" :disabled="!!busy">
-          {{ busy || "登录" }}<ArrowRight aria-hidden="true" />
+        <button type="submit" class="primary login-submit" :disabled="!!busy">
+          <span>{{ busy ? busy + "…" : "登录" }}</span>
+          <ArrowRight aria-hidden="true" />
         </button>
       </div>
-    </form>
 
-    <div class="login-bar">
-      <span class="login-credit">n-ui · 代理与站点管理</span>
-      <button type="button" class="bg-pill" @click="cycleGradient">
-        <Shuffle aria-hidden="true" /><span>换个背景</span>
-      </button>
-    </div>
+      <div class="login-foot">
+        <span
+          class="conn-chip"
+          :class="isSecureContextUI ? 'ok' : plainRemote ? 'danger' : 'info'"
+        >
+          <span class="dot" aria-hidden="true"></span>
+          {{
+            isSecureContextUI
+              ? "HTTPS 加密通道"
+              : plainRemote
+                ? "明文 HTTP"
+                : "本机回环入口"
+          }}
+        </span>
+        <span class="login-hint">终端可通过 sudo navie user 查看账号</span>
+      </div>
+    </form>
   </div>
 
+  <!-- ==================== Operations Console Shell ==================== -->
   <div class="shell" v-else>
     <aside>
       <div class="aside-top">
-        <div class="brand" :title="sidebarCollapsed ? 'n-ui' : undefined">
-          <div class="brand-wordmark">
-            <span class="brand-name">n-ui</span>
-            <span class="brand-pill" aria-hidden="true"><i>N</i></span>
-          </div>
+        <div class="brand-lockup" :title="sidebarCollapsed ? 'n-ui' : undefined">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 28 28" fill="none">
+              <rect
+                x="1.5"
+                y="1.5"
+                width="25"
+                height="25"
+                rx="7.5"
+                stroke="currentColor"
+                stroke-width="1.6"
+              />
+              <path
+                d="M9 19V9l10 10V9"
+                stroke="currentColor"
+                stroke-width="2.2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </span>
+          <span class="brand-name">n-ui</span>
         </div>
       </div>
 
@@ -965,7 +1243,9 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
         <button
           v-for="(t, i) in tabs"
           :key="t"
+          type="button"
           :class="{ chosen: page === i }"
+          :aria-current="page === i ? 'page' : undefined"
           :title="t"
           @click="page = i"
         >
@@ -992,7 +1272,7 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
               aria-label="浅色模式"
               @click.stop="chooseTheme(false)"
             >
-              <Sun />
+              <Sun aria-hidden="true" />
             </button>
             <button
               type="button"
@@ -1003,7 +1283,7 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
               aria-label="深色模式"
               @click.stop="chooseTheme(true)"
             >
-              <Moon />
+              <Moon aria-hidden="true" />
             </button>
           </div>
           <button
@@ -1014,11 +1294,13 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
             :aria-expanded="!sidebarCollapsed"
             @click="toggleSidebar"
           >
-            <PanelLeftOpen v-if="sidebarCollapsed" /><PanelLeftClose v-else />
+            <PanelLeftOpen v-if="sidebarCollapsed" aria-hidden="true" />
+            <PanelLeftClose v-else aria-hidden="true" />
           </button>
         </div>
-        <button class="logout-btn" title="退出登录" @click="logout">
-          <LogOut aria-hidden="true" /><span class="nav-label">退出登录</span>
+        <button type="button" class="logout-btn" title="退出登录" @click="logout">
+          <LogOut aria-hidden="true" />
+          <span class="nav-label">退出登录</span>
         </button>
       </footer>
     </aside>
@@ -1027,11 +1309,11 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
       <header class="page-head">
         <div class="head-title">
           <h1>{{ tabs[page] }}</h1>
-          <span class="mode-pill">{{ state.accessMode }}</span>
-          <span v-if="dirty" class="dirty-pill">有未应用修改</span>
+          <span class="pill info">{{ state.accessMode }}</span>
+          <span v-if="dirty" class="pill warn">有未应用修改</span>
         </div>
         <div class="row head-actions">
-          <button type="button" @click="refresh" title="刷新">
+          <button type="button" class="icon-btn" @click="refresh" title="刷新" aria-label="刷新">
             <RefreshCw aria-hidden="true" />
           </button>
           <button
@@ -1040,7 +1322,8 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
             :disabled="!!busy || (!dirty && state.running)"
             @click="apply"
           >
-            <Check aria-hidden="true" />{{ dirty ? "保存并应用" : "应用配置" }}
+            <Check aria-hidden="true" />
+            <span>{{ dirty ? "保存并应用" : "应用配置" }}</span>
           </button>
         </div>
       </header>
@@ -1071,99 +1354,80 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
         :class="{ bad: failed }"
         role="status"
       >
-        {{ busy ? busy + "…" : notice }}
+        <div class="note-inner">
+          <span>{{ busy ? busy + "…" : notice }}</span>
+          <button
+            v-if="!busy && notice"
+            type="button"
+            class="note-close"
+            aria-label="关闭提示"
+            @click="setFeedback('', false)"
+          >
+            <X aria-hidden="true" />
+          </button>
+        </div>
       </div>
 
       <fieldset :disabled="!!busy">
+        <!-- ==================== Page 0: Overview Cockpit ==================== -->
         <template v-if="page === 0">
-          <div class="status-bar" :class="'is-' + coreStatusClass">
-            <span class="status-item">
-              <span class="pulse-dot" :class="'is-' + coreStatusClass"></span>
-              <strong>{{
-                state.running
-                  ? "服务正常"
-                  : state.version
-                    ? "核心未运行"
-                    : "核心未安装"
-              }}</strong>
-            </span>
-            <span class="status-sep" aria-hidden="true"></span>
-            <span class="status-item">
-              <Server class="s-ico" aria-hidden="true" />
-              {{
-                state.config.Domain
-                  ? state.config.Domain + ":" + state.config.Port
-                  : "尚未配置域名"
-              }}
-            </span>
-            <span class="status-sep" aria-hidden="true"></span>
-            <span class="status-item">
-              <Users class="s-ico" aria-hidden="true" />
-              {{ activeCount }} 个有效账号
-            </span>
-            <span class="status-sep" aria-hidden="true"></span>
-            <span class="status-item">
-              <Activity class="s-ico" aria-hidden="true" />
-              已运行 {{ state.uptime }}
-            </span>
-          </div>
-
           <section class="hero">
-            <svg
-              viewBox="0 0 500 230"
-              preserveAspectRatio="none"
-              aria-hidden="true"
-            >
-              <path
-                v-for="n in 24"
-                :key="n"
-                :d="
-                  'M0 ' +
-                  (215 + n * 4) +
-                  ' Q140 ' +
-                  (230 - n * 8) +
-                  ' 250 ' +
-                  (120 + n * 5) +
-                  ' T520 ' +
-                  (50 + n * 8)
-                "
-                fill="none"
-                stroke="currentColor"
-              />
-            </svg>
-            <div class="hero-top">
-              <small>PROXY GATEWAY</small>
-              <span class="badge-sm" :class="coreStatusClass">{{
-                coreStatusText
-              }}</span>
+            <div class="hero-main">
+              <div class="hero-status">
+                <span class="status-dot" :class="'is-' + coreStatusClass"></span>
+                <span class="pill" :class="coreStatusClass">{{
+                  coreStatusText
+                }}</span>
+                <span v-if="state.config.Domain" class="mono-chip">
+                  {{ state.config.Domain }}:{{ state.config.Port }}
+                </span>
+                <span class="pill muted">
+                  {{ state.config.QUIC ? "HTTP/3 (QUIC)" : "HTTP/2" }}
+                </span>
+              </div>
+              <h2>
+                {{
+                  state.running
+                    ? "代理核心运行中"
+                    : state.version
+                      ? "核心已安装，服务未运行"
+                      : "尚未安装代理核心"
+                }}
+              </h2>
+              <p class="hero-desc">
+                {{
+                  state.config.Domain
+                    ? `当前由 ${state.version || "代理核心"} 提供服务，已启用 ${activeCount} 个有效代理账号。`
+                    : "先安装代理核心，再配置服务域名、代理账号与伪装站点。"
+                }}
+              </p>
             </div>
-            <h2>
-              {{
-                state.running
-                  ? "代理核心运行中"
-                  : state.version
-                    ? "核心已安装，服务未运行"
-                    : "尚未安装代理核心"
-              }}
-            </h2>
-            <p>
-              {{
-                state.config.Domain
-                  ? state.config.Domain +
-                    ":" +
-                    state.config.Port +
-                    (state.config.QUIC ? " · HTTP/3 (QUIC)" : " · HTTP/2")
-                  : "安装核心后，设置域名、代理账号和网站。"
-              }}
-            </p>
-            <button
-              type="button"
-              class="primary"
-              @click="page = state.version ? 1 : 4"
-            >
-              {{ state.version ? "配置代理" : "安装核心"
-              }}<ArrowRight aria-hidden="true" />
-            </button>
+            <div class="hero-actions">
+              <button
+                type="button"
+                class="primary"
+                @click="page = state.version ? 1 : 4"
+              >
+                <span>{{ state.version ? "配置代理" : "安装核心" }}</span>
+                <ArrowRight aria-hidden="true" />
+              </button>
+              <button
+                v-if="state.version && !state.running"
+                type="button"
+                :disabled="!!task?.running"
+                @click="coreAction('start', '启动')"
+              >
+                <Play aria-hidden="true" />启动核心
+              </button>
+              <button
+                v-else-if="state.version && state.running"
+                type="button"
+                :disabled="!!task?.running"
+                @click="coreAction('restart', '重启')"
+              >
+                <RotateCcw aria-hidden="true" />重启核心
+              </button>
+            </div>
           </section>
 
           <div class="grid">
@@ -1171,36 +1435,43 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
               <div class="kpi-head">
                 <Activity class="kpi-ico accent" aria-hidden="true" />
                 <span class="kpi-title">面板运行时间</span>
-                <span class="kpi-sub">在线</span>
+                <span class="kpi-meta mono">v{{ state.panelVersion }}</span>
               </div>
               <div class="kpi-val">
-                <strong class="kpi-num accent">{{ state.uptime }}</strong>
+                <strong class="kpi-num">{{ state.uptime }}</strong>
               </div>
-              <p class="kpi-note">管理面板持续运行时长</p>
+              <p class="kpi-note">管理面板持续在线时长</p>
             </div>
 
             <div class="card kpi">
               <div class="kpi-head">
-                <Users class="kpi-ico warm" aria-hidden="true" />
-                <span class="kpi-title">有效账号</span>
-                <span class="kpi-sub">单站多账号</span>
+                <Users class="kpi-ico" aria-hidden="true" />
+                <span class="kpi-title">有效代理账号</span>
+                <span class="kpi-meta">{{ activeRatio }}%</span>
               </div>
               <div class="kpi-val">
-                <strong class="kpi-num warm">{{ activeCount }}</strong>
+                <strong class="kpi-num">{{ activeCount }}</strong>
                 <span class="kpi-unit">/ {{ totalCount }} 个</span>
               </div>
-              <p class="kpi-note">当前启用且未过期账号数</p>
+              <div class="meter" aria-hidden="true">
+                <div
+                  class="meter-fill accent"
+                  :style="{ width: activeRatio + '%' }"
+                ></div>
+              </div>
             </div>
 
             <div class="card kpi">
               <div class="kpi-head">
                 <ShieldCheck class="kpi-ico" aria-hidden="true" />
-                <span class="kpi-title">证书到期</span>
-                <span class="kpi-sub">TLS</span>
+                <span class="kpi-title">TLS 证书到期</span>
+                <span class="kpi-meta" v-if="!Number.isNaN(days)">
+                  {{ days > 0 ? `剩余 ${days} 天` : "已过期" }}
+                </span>
               </div>
               <div class="kpi-val">
                 <strong
-                  class="badge-lg"
+                  class="pill-lg"
                   :class="[
                     certBadgeClass,
                     { bad: !Number.isNaN(days) && days <= 30 },
@@ -1209,98 +1480,151 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                   {{ state.expiry || "未检测到" }}
                 </strong>
               </div>
-              <p class="kpi-note">
-                {{
-                  !Number.isNaN(days)
-                    ? days > 0
-                      ? `剩余 ${days} 天`
-                      : "证书已过期"
-                    : "配置域名并应用后自动检测"
-                }}
-              </p>
+              <div class="meter" aria-hidden="true">
+                <div
+                  class="meter-fill"
+                  :class="certBadgeClass"
+                  :style="{ width: certRatio + '%' }"
+                ></div>
+              </div>
             </div>
 
             <div class="card kpi">
               <div class="kpi-head">
-                <Cpu class="kpi-ico" aria-hidden="true" />
-                <span class="kpi-title">协议与核心</span>
-                <span class="kpi-sub">{{
-                  state.config.QUIC ? "H3 / H2" : "H2"
+                <Server class="kpi-ico" aria-hidden="true" />
+                <span class="kpi-title">端口就绪状态</span>
+                <span class="kpi-meta">{{
+                  state.config.QUIC ? "TCP+UDP" : "TCP"
                 }}</span>
               </div>
               <div class="kpi-val">
-                <strong class="badge-lg" :class="coreStatusClass">{{
-                  coreStatusText
-                }}</strong>
+                <strong class="kpi-num">{{ portSummary.free }}</strong>
+                <span class="kpi-unit">/ {{ portSummary.total }} 可用</span>
               </div>
               <p class="kpi-note">
-                {{ state.version || "尚未安装核心可执行文件" }}
+                {{
+                  portSummary.free === portSummary.total
+                    ? "关键监听端口均无冲突"
+                    : "存在已占用端口，请核对下方列表"
+                }}
               </p>
             </div>
           </div>
 
-          <section>
-            <div class="card-head">
-              <h3><Server aria-hidden="true" />服务信息</h3>
-              <span
-                class="badge-sm"
-                :class="state.config.QUIC ? 'info' : 'muted'"
-              >
-                {{ state.config.QUIC ? "HTTP/3 (QUIC)" : "HTTP/2" }}
-              </span>
-            </div>
-            <div class="line">
-              <span>面板版本</span>
-              <span class="kv-val">{{ state.panelVersion }}</span>
-            </div>
-            <div class="line">
-              <span>核心版本</span>
-              <span class="kv-val">{{ state.version || "未安装" }}</span>
-            </div>
-            <div class="line">
-              <span>面板路径</span>
-              <code>{{ state.panelPath || "/" }}</code>
-            </div>
-            <div class="line">
-              <span>两步验证</span>
-              <b :class="state.totpEnabled ? 'ok-tag' : 'muted-tag'">{{
-                state.totpEnabled ? "已开启" : "未开启"
-              }}</b>
-            </div>
-            <div class="line">
-              <span>TCP 端口</span>
-              <div class="row">
-                <b
-                  v-for="(ok, p) in state.ports"
-                  :key="'tcp-' + p"
-                  :class="ok ? 'ok-tag' : 'bad-tag'"
-                  >{{ p }} {{ ok ? "可用" : "已占用" }}</b
+          <div class="overview-split">
+            <section>
+              <div class="card-head">
+                <h3><Server aria-hidden="true" />服务信息</h3>
+                <span
+                  class="pill"
+                  :class="state.config.QUIC ? 'info' : 'muted'"
                 >
+                  {{ state.config.QUIC ? "HTTP/3 (QUIC)" : "HTTP/2" }}
+                </span>
               </div>
-            </div>
-            <div class="line">
-              <span>UDP 端口 (QUIC)</span>
-              <div class="row">
-                <b
-                  v-for="(ok, p) in state.udpPorts"
-                  :key="'udp-' + p"
-                  :class="ok ? 'ok-tag' : 'bad-tag'"
-                  >{{ p }} {{ ok ? "可用" : "已占用" }}</b
+              <div class="line">
+                <span>面板版本</span>
+                <span class="kv-val mono">{{ state.panelVersion }}</span>
+              </div>
+              <div class="line">
+                <span>核心版本</span>
+                <span class="kv-val mono">{{ state.version || "未安装" }}</span>
+              </div>
+              <div class="line">
+                <span>管理员账号</span>
+                <div class="row">
+                  <code class="mono">{{ state.adminUser || "admin" }}</code>
+                  <span v-if="state.defaultAdminUser" class="pill warn">默认</span>
+                </div>
+              </div>
+              <div class="line">
+                <span>面板路径</span>
+                <code class="mono">{{ state.panelPath || "/" }}</code>
+              </div>
+              <div class="line">
+                <span>两步验证</span>
+                <b :class="state.totpEnabled ? 'ok-tag' : 'muted-tag'">{{
+                  state.totpEnabled ? "已开启" : "未开启"
+                }}</b>
+              </div>
+              <div class="line">
+                <span>TCP 端口</span>
+                <div class="row">
+                  <b
+                    v-for="(ok, p) in state.ports"
+                    :key="'tcp-' + p"
+                    class="mono"
+                    :class="ok ? 'ok-tag' : 'bad-tag'"
+                    >{{ p }} {{ ok ? "可用" : "已占用" }}</b
+                  >
+                </div>
+              </div>
+              <div class="line">
+                <span>UDP 端口 (QUIC)</span>
+                <div class="row">
+                  <b
+                    v-for="(ok, p) in state.udpPorts"
+                    :key="'udp-' + p"
+                    class="mono"
+                    :class="ok ? 'ok-tag' : 'bad-tag'"
+                    >{{ p }} {{ ok ? "可用" : "已占用" }}</b
+                  >
+                </div>
+              </div>
+              <div class="line">
+                <span>最近操作</span>
+                <span class="kv-val muted">{{ state.last || "暂无操作" }}</span>
+              </div>
+            </section>
+
+            <section>
+              <div class="card-head">
+                <h3><ShieldCheck aria-hidden="true" />安全与就绪自检</h3>
+                <span class="pill muted">
+                  {{ readinessChecks.filter((x) => x.ok).length }} /
+                  {{ readinessChecks.length }}
+                </span>
+              </div>
+              <div class="check-list">
+                <div
+                  v-for="item in readinessChecks"
+                  :key="item.label"
+                  class="check-item"
                 >
+                  <CheckCircle2
+                    v-if="item.ok"
+                    class="check-ico ok"
+                    aria-hidden="true"
+                  />
+                  <AlertCircle
+                    v-else
+                    class="check-ico warn"
+                    aria-hidden="true"
+                  />
+                  <div class="check-body">
+                    <div class="check-title">{{ item.label }}</div>
+                    <div class="check-hint">{{ item.hint }}</div>
+                  </div>
+                  <button
+                    v-if="!item.ok"
+                    type="button"
+                    class="btn-sm"
+                    @click="page = item.tab"
+                  >
+                    {{ item.action }}
+                  </button>
+                </div>
               </div>
-            </div>
-            <div class="line">
-              <span>最近操作</span>
-              <span class="kv-val muted">{{ state.last || "暂无操作" }}</span>
-            </div>
-          </section>
+            </section>
+          </div>
         </template>
 
+        <!-- ==================== Page 1: Proxy & Accounts ==================== -->
         <template v-if="page === 1">
           <section>
             <div class="card-head">
               <h3><Server aria-hidden="true" />代理入口</h3>
-              <span class="badge-sm info">单站多账号</span>
+              <span class="pill info">单站多账号</span>
             </div>
             <div class="pair">
               <label
@@ -1324,204 +1648,318 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
               >
             </label>
             <p class="hint">
-              保留原站可选 8443 和 DNS 验证。接管 443
-              前，请先把原站迁至内部端口，再配置网站反向代理。
+              保留原站可选 8443 并配合 DNS 证书。接管 443 前请先把原站迁至内部端口再配置反向代理。
             </p>
           </section>
 
           <section>
             <div class="card-head">
               <h3><Users aria-hidden="true" />代理账号</h3>
-              <button type="button" @click="add">
+              <button type="button" class="primary" @click="add">
                 <Plus aria-hidden="true" />添加账号
               </button>
             </div>
             <p class="hint">
-              未设置有效账号时仅提供网站。到期或停用后拒绝新连接，已有连接自然结束（如需立即断开所有连接，可在核心管理重启核心）。时间使用本地时区。
+              未设置有效账号时仅提供伪装网站。停用或到期后拒绝新连接，已有连接自然结束；时间均按本地时区解析。
             </p>
             <div v-if="!c.Accounts?.length" class="empty-state">
-              暂无代理账号，点击右上角「添加账号」创建第一个账号。
+              <p>当前尚未创建代理账号。</p>
+              <button type="button" @click="add">
+                <Plus aria-hidden="true" />创建第一个代理账号
+              </button>
             </div>
-            <div
-              v-for="(a, i) in c.Accounts as User[]"
-              :key="rowKey(a)"
-              class="user"
-            >
-              <div class="pair">
-                <label>用户名<input v-model.trim="a.Name" /></label>
-                <label
-                  >备注（可选）<input
-                    v-model.trim="a.Remark"
-                    placeholder="如：手机 / 家用"
-                /></label>
-                <label
-                  >密码 · 至少 12 位
-                  <div class="row input-group">
-                    <input
-                      :type="shown[rowKey(a)] ? 'text' : 'password'"
-                      v-model="a.Password"
-                      autocomplete="new-password"
-                      placeholder="留空保留原密码"
-                    />
-                    <button
-                      type="button"
-                      class="icon-btn"
-                      :title="shown[rowKey(a)] ? '隐藏密码' : '显示密码'"
-                      @click="shown[rowKey(a)] = !shown[rowKey(a)]"
-                    >
-                      <EyeOff v-if="shown[rowKey(a)]" /><Eye v-else />
-                    </button>
-                    <button
-                      type="button"
-                      class="icon-btn"
-                      title="复制密码"
-                      :disabled="!a.Password"
-                      @click="copyText(a.Password, '已复制账号密码')"
-                    >
-                      <Copy />
-                    </button>
-                    <button
-                      type="button"
-                      class="icon-btn"
-                      title="随机密码"
-                      @click="
-                        a.Password = random();
-                        shown[rowKey(a)] = true;
-                      "
-                    >
-                      <Shuffle />
-                    </button>
-                  </div>
-                </label>
-                <label
-                  >到期时间<input
-                    type="datetime-local"
-                    :value="local(a.Expires)"
-                    @change="a.Expires = time($event)"
-                /></label>
-              </div>
-              <div class="user-foot">
-                <label class="toggle-row compact">
-                  <input type="checkbox" class="switch" v-model="a.Enabled" />
-                  <span
-                    class="badge-sm"
-                    :class="
-                      active(a) ? 'ok' : a.Enabled ? 'warn' : 'muted'
-                    "
-                    >{{
-                      active(a) ? "有效" : a.Enabled ? "已到期" : "禁用"
-                    }}</span
-                  >
-                </label>
-                <div class="row">
-                  <button
-                    type="button"
-                    :disabled="dirty || !a.ID || !active(a)"
-                    @click="manageSubscription(a)"
-                    :title="a.ID ? '复制此账号的订阅地址' : '请先保存账号'"
-                  ><Copy aria-hidden="true" />复制 Clash 订阅</button>
-                  <button type="button" :disabled="dirty || !active(a)"
-                    @click="openExport(a, 'https')"
-                  >
-                    <QrCode aria-hidden="true" />分享 / 导出
-                  </button>
-                  <button
-                    type="button"
-                    class="icon-btn danger-btn"
-                    title="删除"
-                    @click="c.Accounts.splice(i, 1)"
-                  >
-                    <Trash2 />
-                  </button>
-                </div>
-              </div>
-              <button v-if="!active(a) && a.ID && !dirty" type="button" @click="manageSubscription(a, true)">重置此账号订阅链接</button>
-              <section v-if="subscription && subscription.id === a.ID && !dirty" class="subscription-panel">
-                <label>此账号的 Clash 订阅地址
-                  <input readonly :value="subscription.url" @focus="($event.target as HTMLInputElement).select()" />
-                </label>
-                <small>在 Clash Verge Rev 的「订阅」中导入此地址。需要 Mihomo 1.19.36 或更新版本。</small>
-                <div class="row">
-                  <button type="button" @click="copyText(subscription.url, '已复制订阅链接')">复制地址</button>
-                  <button type="button" @click="manageSubscription(a, true)">重置链接</button>
-                  <button type="button" @click="subscription = null">收起</button>
-                </div>
-              </section>
+            <div v-else class="account-list">
               <div
-                v-if="exportBox && exportBox.accountName === a.Name"
-                class="share-box"
+                v-for="(a, i) in c.Accounts as User[]"
+                :key="rowKey(a)"
+                class="account-item"
               >
-                <div class="line">
-                  <div class="seg-tabs">
+                <div class="account-head">
+                  <div class="account-id">
+                    <span
+                      class="status-dot"
+                      :class="
+                        active(a) ? 'is-ok' : a.Enabled ? 'is-warn' : 'is-muted'
+                      "
+                    ></span>
+                    <strong>{{ a.Name || "未命名账号" }}</strong>
+                    <span v-if="a.Remark" class="account-remark">{{
+                      a.Remark
+                    }}</span>
+                    <span
+                      class="pill"
+                      :class="
+                        active(a) ? 'ok' : a.Enabled ? 'warn' : 'muted'
+                      "
+                      >{{
+                        active(a) ? "有效" : a.Enabled ? "已到期" : "禁用"
+                      }}</span
+                    >
+                  </div>
+                  <div class="row">
+                    <label class="toggle-row compact">
+                      <input
+                        type="checkbox"
+                        class="switch"
+                        v-model="a.Enabled"
+                        :aria-label="'启用账号 ' + (a.Name || i + 1)"
+                      />
+                    </label>
                     <button
                       type="button"
-                      :class="{ primary: exportBox.proto === 'https' }"
+                      class="btn-sm"
+                      :disabled="dirty || !a.ID || !active(a)"
+                      :title="a.ID ? '复制此账号的订阅地址' : '请先保存账号'"
+                      @click="manageSubscription(a)"
+                    >
+                      <Link2 aria-hidden="true" />复制 Clash 订阅
+                    </button>
+                    <button
+                      type="button"
+                      class="btn-sm"
+                      :disabled="dirty || !active(a)"
                       @click="openExport(a, 'https')"
                     >
-                      HTTPS (H2)
+                      <QrCode aria-hidden="true" />分享 / 导出
                     </button>
                     <button
                       type="button"
-                      :class="{ primary: exportBox.proto === 'quic' }"
-                      :disabled="!state.config.QUIC"
-                      @click="openExport(a, 'quic')"
+                      class="icon-btn danger-btn"
+                      title="删除"
+                      aria-label="删除账号"
+                      @click="c.Accounts.splice(i, 1)"
                     >
-                      QUIC (H3)
+                      <Trash2 aria-hidden="true" />
                     </button>
                   </div>
+                </div>
+
+                <div class="pair">
+                  <label>用户名<input v-model.trim="a.Name" /></label>
+                  <label
+                    >备注（可选）<input
+                      v-model.trim="a.Remark"
+                      placeholder="如：手机 / 家用"
+                  /></label>
+                  <label
+                    >密码 · 至少 12 位
+                    <div class="row input-group">
+                      <input
+                        :type="shown[rowKey(a)] ? 'text' : 'password'"
+                        class="mono"
+                        v-model="a.Password"
+                        autocomplete="new-password"
+                        placeholder="留空保留原密码"
+                      />
+                      <button
+                        type="button"
+                        class="icon-btn"
+                        :title="shown[rowKey(a)] ? '隐藏密码' : '显示密码'"
+                        :aria-label="shown[rowKey(a)] ? '隐藏密码' : '显示密码'"
+                        @click="shown[rowKey(a)] = !shown[rowKey(a)]"
+                      >
+                        <EyeOff v-if="shown[rowKey(a)]" aria-hidden="true" />
+                        <Eye v-else aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        class="icon-btn"
+                        title="复制密码"
+                        aria-label="复制密码"
+                        :disabled="!a.Password"
+                        @click="copyText(a.Password, '已复制账号密码')"
+                      >
+                        <Copy aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        class="icon-btn"
+                        title="随机密码"
+                        aria-label="随机密码"
+                        @click="
+                          a.Password = random();
+                          shown[rowKey(a)] = true;
+                        "
+                      >
+                        <Shuffle aria-hidden="true" />
+                      </button>
+                    </div>
+                  </label>
+                  <label
+                    >到期时间<input
+                      type="datetime-local"
+                      :value="local(a.Expires)"
+                      @change="a.Expires = time($event)"
+                  /></label>
+                </div>
+
+                <div v-if="!active(a) && a.ID && !dirty" class="row" style="margin-top: 8px">
                   <button
                     type="button"
-                    class="icon-btn"
-                    title="关闭"
-                    @click="exportBox = null"
+                    class="btn-sm"
+                    @click="manageSubscription(a, true)"
                   >
-                    <X />
+                    重置此账号订阅链接
                   </button>
                 </div>
-                <div class="share-body">
-                  <svg
-                    v-if="exportBox.qr && exportBox.qr.length"
-                    class="qr"
-                    :viewBox="`0 0 ${exportBox.qr.length + 8} ${exportBox.qr.length + 8}`"
-                    shape-rendering="crispEdges"
-                    aria-label="分享二维码"
-                  >
-                    <rect
-                      x="0"
-                      y="0"
-                      :width="exportBox.qr.length + 8"
-                      :height="exportBox.qr.length + 8"
-                      fill="#ffffff"
-                    />
-                    <rect
-                      v-for="(pt, idx) in qrRects(exportBox.qr)"
-                      :key="idx"
-                      :x="pt.x"
-                      :y="pt.y"
-                      width="1"
-                      height="1"
-                      fill="#1f2328"
-                    />
-                  </svg>
-                  <div v-else class="qr-fallback">
-                    {{ exportBox.qrError || "内容过长，未生成二维码" }}
+
+                <!-- Inline Subscription Drawer (replaces native window.prompt) -->
+                <div
+                  v-if="subscription && subscription.id === a.ID && !dirty"
+                  class="inset-panel"
+                >
+                  <div class="line">
+                    <strong class="inset-title">Clash 远程订阅</strong>
+                    <button
+                      type="button"
+                      class="icon-btn"
+                      title="关闭"
+                      aria-label="关闭订阅面板"
+                      @click="subscription = null"
+                    >
+                      <X aria-hidden="true" />
+                    </button>
                   </div>
-                  <div class="share-info">
+                  <template v-if="subscription.needOrigin">
+                    <p class="hint">
+                      当前为本机回环或明文入口，请输入客户端可访问的外部面板 HTTPS 地址（含外部端口）：
+                    </p>
+                    <div class="row input-group">
+                      <input
+                        type="url"
+                        class="mono"
+                        v-model.trim="subscription.originInput"
+                        placeholder="https://panel.example.org:8888"
+                      />
+                      <button
+                        type="button"
+                        class="primary"
+                        @click="
+                          finishSubscription(
+                            a,
+                            subscription.originInput || '',
+                            !!subscription.rotatePending,
+                          )
+                        "
+                      >
+                        生成并复制
+                      </button>
+                    </div>
+                  </template>
+                  <template v-else>
                     <label
-                      >客户端分享链接（{{ exportBox.proto.toUpperCase() }}）
-                      <input type="text" :value="exportBox.uri" readonly
-                    /></label>
+                      >此账号的 Clash 订阅地址
+                      <input
+                        class="mono"
+                        readonly
+                        :value="subscription.url"
+                        @focus="($event.target as HTMLInputElement).select()"
+                      />
+                    </label>
+                    <p class="hint">
+                      在 Clash Verge Rev 的「订阅」中导入此地址（需 Mihomo v1.19.36 或更新版本）。
+                    </p>
                     <div class="row">
                       <button
                         type="button"
                         class="primary"
-                        @click="copyText(exportBox.uri, '已复制分享链接')"
+                        @click="copyText(subscription.url, '已复制订阅链接')"
                       >
-                        <Copy aria-hidden="true" />复制链接
+                        <Copy aria-hidden="true" />复制地址
                       </button>
-                      <button type="button" @click="downloadExportJSON">
-                        <Download aria-hidden="true" />下载 JSON
+                      <button
+                        type="button"
+                        @click="manageSubscription(a, true)"
+                      >
+                        重置链接
                       </button>
+                    </div>
+                  </template>
+                </div>
+
+                <!-- Inline Share & QR Drawer -->
+                <div
+                  v-if="exportBox && exportBox.accountName === a.Name"
+                  class="inset-panel"
+                >
+                  <div class="line">
+                    <div class="seg-tabs">
+                      <button
+                        type="button"
+                        :class="{ primary: exportBox.proto === 'https' }"
+                        @click="openExport(a, 'https')"
+                      >
+                        HTTPS (H2)
+                      </button>
+                      <button
+                        type="button"
+                        :class="{ primary: exportBox.proto === 'quic' }"
+                        :disabled="!state.config.QUIC"
+                        @click="openExport(a, 'quic')"
+                      >
+                        QUIC (H3)
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      class="icon-btn"
+                      title="关闭"
+                      aria-label="关闭分享面板"
+                      @click="exportBox = null"
+                    >
+                      <X aria-hidden="true" />
+                    </button>
+                  </div>
+                  <div class="share-body">
+                    <svg
+                      v-if="exportBox.qr && exportBox.qr.length"
+                      class="qr"
+                      :viewBox="`0 0 ${exportBox.qr.length + 8} ${exportBox.qr.length + 8}`"
+                      shape-rendering="crispEdges"
+                      aria-label="分享二维码"
+                    >
+                      <rect
+                        x="0"
+                        y="0"
+                        :width="exportBox.qr.length + 8"
+                        :height="exportBox.qr.length + 8"
+                        fill="#ffffff"
+                      />
+                      <rect
+                        v-for="(pt, idx) in qrRects(exportBox.qr)"
+                        :key="idx"
+                        :x="pt.x"
+                        :y="pt.y"
+                        width="1"
+                        height="1"
+                        fill="#111827"
+                      />
+                    </svg>
+                    <div v-else class="qr-fallback">
+                      {{ exportBox.qrError || "内容过长，未生成二维码" }}
+                    </div>
+                    <div class="share-info">
+                      <label
+                        >客户端分享链接（{{ exportBox.proto.toUpperCase() }}）
+                        <input
+                          type="text"
+                          class="mono"
+                          :value="exportBox.uri"
+                          readonly
+                        />
+                      </label>
+                      <div class="row">
+                        <button
+                          type="button"
+                          class="primary"
+                          @click="copyText(exportBox.uri, '已复制分享链接')"
+                        >
+                          <Copy aria-hidden="true" />复制链接
+                        </button>
+                        <button type="button" @click="downloadExportJSON">
+                          <Download aria-hidden="true" />下载 JSON
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -1530,6 +1968,7 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
           </section>
         </template>
 
+        <!-- ==================== Page 2: Site Deployment ==================== -->
         <template v-if="page === 2">
           <section>
             <div class="card-head">
@@ -1562,12 +2001,20 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                 <label>网站标题<input v-model="c.Title" /></label>
               </div>
               <label>正文<textarea v-model="c.Description" rows="4" /></label>
-              <div class="preview" :class="c.Site">
-                <small>{{
-                  c.Site === "studio" ? "FIELD STUDIO" : "DAILY JOURNAL"
-                }}</small>
-                <h2>{{ c.Title }}</h2>
-                {{ c.Description }}
+              <div class="browser-frame">
+                <div class="browser-bar" aria-hidden="true">
+                  <span class="b-dots"><i></i><i></i><i></i></span>
+                  <span class="b-url mono">
+                    https://{{ c.Domain || "site.example.com" }}/
+                  </span>
+                </div>
+                <div class="preview" :class="c.Site">
+                  <span class="preview-kicker">{{
+                    c.Site === "studio" ? "林间工作室" : "夜读日志"
+                  }}</span>
+                  <h2>{{ c.Title }}</h2>
+                  <p>{{ c.Description }}</p>
+                </div>
               </div>
             </template>
 
@@ -1579,8 +2026,8 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                   accept=".html,.htm,.zip,text/html,application/zip"
                   @change="zip"
                 />
-                <span v-if="c.Bundle" class="badge-sm ok" style="margin-top: 6px"
-                  >已选择 {{ c.Bundle.slice(0, 8) }}</span
+                <span v-if="c.Bundle" class="pill ok" style="margin-top: 8px"
+                  >已暂存 {{ c.Bundle.slice(0, 8) }}</span
                 >
               </label>
               <p class="hint">
@@ -1592,18 +2039,19 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
             <template v-if="c.Mode === 'reverse'">
               <label
                 >已有网站或伪装目标地址<input
+                  class="mono"
                   v-model.trim="c.Upstream"
                   placeholder="http://127.0.0.1:8080 或 https://example.org"
               /></label>
               <p class="hint">
                 支持反代本机服务（如 http://127.0.0.1:8080）或外部 HTTPS
-                网站作为伪装站（如 https://example.org，将自动改写上游 Host
-                头）。
+                网站作为伪装站（如 https://example.org，将自动改写上游 Host 头）。
               </p>
             </template>
           </section>
         </template>
 
+        <!-- ==================== Page 3: Certificates ==================== -->
         <template v-if="page === 3">
           <section>
             <div class="card-head">
@@ -1611,7 +2059,7 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                 <ShieldCheck aria-hidden="true" />证书来源 ·
                 {{ c.Domain || "请先配置域名" }}
               </h3>
-              <span class="badge-sm" :class="certBadgeClass">
+              <span class="pill" :class="certBadgeClass">
                 {{ state.expiry || "未知到期日" }}
               </span>
             </div>
@@ -1629,11 +2077,13 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
               <div class="pair">
                 <label
                   >完整证书链路径<input
+                    class="mono"
                     v-model.trim="c.Chain"
                     placeholder="/etc/navie/certs/fullchain.pem"
                 /></label>
                 <label
                   >私钥路径<input
+                    class="mono"
                     v-model.trim="c.Key"
                     placeholder="/etc/navie/certs/key.pem"
                 /></label>
@@ -1669,7 +2119,7 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
             </div>
             <p class="hint">
               使用前请先在服务器执行 <code>sudo navie tools</code> 安装
-              acme.sh。签发将在后台执行，完成后请点击「保存并应用」。
+              acme.sh。签发在后台执行，完成后点击「保存并应用」。
             </p>
             <div class="pair">
               <label
@@ -1691,6 +2141,7 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
               /></label>
               <label
                 >凭据 JSON<textarea
+                  class="mono"
                   v-model="keys.JSON"
                   placeholder='{"CF_Token":"..."}'
               /></label>
@@ -1719,6 +2170,7 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
           </section>
         </template>
 
+        <!-- ==================== Page 4: Core Management ==================== -->
         <template v-if="page === 4">
           <section>
             <div class="card-head">
@@ -1726,14 +2178,14 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                 <Cpu aria-hidden="true" />当前核心 ·
                 {{ state.version || "未安装" }}
               </h3>
-              <span class="badge-sm" :class="coreStatusClass">{{
+              <span class="pill" :class="coreStatusClass">{{
                 coreStatusText
               }}</span>
             </div>
             <p class="hint">
               {{ state.platform }} ·
-              优先使用官方核心，缺少匹配版本时本机编译（需已执行
-              <code>sudo navie tools</code>）。安装将在后台执行。
+              优先下载官方预编译核心，缺少匹配版本时本机编译（需已执行
+              <code>sudo navie tools</code>）。安装过程在后台执行。
             </p>
             <div class="row" style="margin-bottom: 12px">
               <button type="button" @click="fetchReleases">
@@ -1742,6 +2194,7 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
             </div>
             <label
               >目标版本<input
+                class="mono"
                 list="tags"
                 placeholder="v2.11.7-naive2"
                 v-model.trim="tag"
@@ -1756,7 +2209,8 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                 :disabled="!tag || !!task?.running"
                 @click="install(false)"
               >
-                安装指定版本<ChevronRight aria-hidden="true" />
+                <span>安装指定版本</span>
+                <ChevronRight aria-hidden="true" />
               </button>
               <button
                 v-if="!state.running"
@@ -1790,13 +2244,13 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
               <h3><Upload aria-hidden="true" />自定义核心</h3>
             </div>
             <p class="hint">
-              仅上传可信的 Linux 可执行文件。校验值应来自独立的可信来源。
+              仅上传可信的 Linux 可执行文件，校验值应来自独立的可信来源。
             </p>
             <div class="pair">
               <label
                 >核心文件<input type="file" @change="bin = file($event)"
               /></label>
-              <label>SHA-256<input v-model.trim="sha" /></label>
+              <label>SHA-256<input class="mono" v-model.trim="sha" /></label>
             </div>
             <button
               type="button"
@@ -1809,19 +2263,128 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
           </section>
         </template>
 
+        <!-- ==================== Page 5: Panel Settings ==================== -->
         <template v-if="page === 5">
+          <!-- First-class Admin Login Username & Password Card at Top -->
+          <section>
+            <div class="card-head">
+              <h3><Lock aria-hidden="true" />管理员登录账号与密码</h3>
+              <div class="row">
+                <code class="mono">{{ state.adminUser || "admin" }}</code>
+                <span v-if="state.defaultAdminUser" class="pill warn">
+                  建议修改默认用户名
+                </span>
+              </div>
+            </div>
+            <p class="hint">
+              支持单独修改登录用户名、单独修改密码或同时修改。保存后会自动注销其他登录会话；忘记时可在服务器运行
+              <code>sudo navie user</code> 或 <code>sudo navie reset</code>。
+            </p>
+            <form @submit.prevent="saveCredentials">
+              <div class="pair">
+                <label>
+                  管理员用户名（3–32 位字母、数字、. _ -）
+                  <input
+                    type="text"
+                    autocomplete="username"
+                    autocapitalize="off"
+                    spellcheck="false"
+                    v-model.trim="adminUserInput"
+                    :class="{ 'is-invalid': adminUserInput && !adminUserValid }"
+                    required
+                  />
+                  <span
+                    v-if="adminUserInput && !adminUserValid"
+                    class="field-msg bad"
+                    >用户名须为 3–32 位字母、数字、. _ -</span
+                  >
+                </label>
+                <label>
+                  当前登录密码（必填验证）
+                  <div class="row input-group">
+                    <input
+                      :type="credPwdShown ? 'text' : 'password'"
+                      autocomplete="current-password"
+                      v-model="currentPwd"
+                      required
+                    />
+                    <button
+                      type="button"
+                      class="icon-btn"
+                      :title="credPwdShown ? '隐藏密码' : '显示密码'"
+                      :aria-label="credPwdShown ? '隐藏密码' : '显示密码'"
+                      @click="credPwdShown = !credPwdShown"
+                    >
+                      <EyeOff v-if="credPwdShown" aria-hidden="true" />
+                      <Eye v-else aria-hidden="true" />
+                    </button>
+                  </div>
+                </label>
+                <label>
+                  新登录密码 · 12–72 位（留空仅修改用户名）
+                  <input
+                    :type="credPwdShown ? 'text' : 'password'"
+                    autocomplete="new-password"
+                    v-model="nextPwd"
+                    :class="{ 'is-invalid': nextPwd && !nextPwdValid }"
+                    placeholder="不修改密码请留空"
+                  />
+                  <span
+                    v-if="nextPwd"
+                    class="field-msg"
+                    :class="nextPwdValid ? 'ok-text' : 'bad'"
+                  >
+                    {{
+                      nextPwdValid
+                        ? `密码长度符合要求（${nextPwdBytes} 字节）`
+                        : `当前 ${nextPwdBytes} 字节，需为 12–72 字节`
+                    }}
+                  </span>
+                </label>
+                <label>
+                  确认新密码
+                  <input
+                    :type="credPwdShown ? 'text' : 'password'"
+                    autocomplete="new-password"
+                    v-model="confirmPwd"
+                    :disabled="!nextPwd"
+                    :class="{
+                      'is-invalid': nextPwd && confirmPwd && !confirmPwdMatch,
+                    }"
+                    placeholder="再次输入新密码"
+                  />
+                  <span
+                    v-if="nextPwd && confirmPwd && !confirmPwdMatch"
+                    class="field-msg bad"
+                    >两次输入的新密码不一致</span
+                  >
+                </label>
+              </div>
+              <div class="row" style="margin-top: 6px">
+                <button
+                  type="submit"
+                  class="primary"
+                  :disabled="!canSubmitCredentials"
+                >
+                  <Check aria-hidden="true" />保存登录凭据
+                </button>
+              </div>
+            </form>
+          </section>
+
           <section>
             <div class="card-head">
               <h3><Settings aria-hidden="true" />自定义面板访问路径</h3>
-              <code>{{ state.panelPath || "/" }}</code>
+              <code class="mono">{{ state.panelPath || "/" }}</code>
             </div>
             <p class="hint">
-              设置后访问非该前缀路径将返回 404，可防止路径扫描。若遗忘路径，可在终端运行
+              设置后访问非该前缀路径将返回 404，可减少暴露面。若遗忘路径，可在终端运行
               <code>sudo n-ui</code> 选 7 重置为 <code>/</code>。
             </p>
             <div class="pair align-end">
               <label
                 >路径前缀（如 /panel-abc/，留空或 / 恢复根路径）<input
+                  class="mono"
                   v-model.trim="panelPathInput"
                   placeholder="/panel-abc/"
               /></label>
@@ -1835,49 +2398,9 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
 
           <section>
             <div class="card-head">
-              <h3><Lock aria-hidden="true" />修改管理员口令</h3>
-            </div>
-            <form @submit.prevent="updatePassword">
-              <div class="pair align-end">
-                <label
-                  >当前口令<input
-                    type="password"
-                    autocomplete="current-password"
-                    v-model="currentPwd"
-                    required
-                /></label>
-                <label
-                  >新口令 · 12–72 位<input
-                    type="password"
-                    autocomplete="new-password"
-                    v-model="nextPwd"
-                    required
-                /></label>
-                <label
-                  >确认新口令<input
-                    type="password"
-                    autocomplete="new-password"
-                    v-model="confirmPwd"
-                    required
-                /></label>
-                <div class="field-action">
-                  <button
-                    type="submit"
-                    class="primary"
-                    :disabled="!currentPwd || !nextPwd || !confirmPwd"
-                  >
-                    更新口令
-                  </button>
-                </div>
-              </div>
-            </form>
-          </section>
-
-          <section>
-            <div class="card-head">
               <h3><ShieldAlert aria-hidden="true" />两步验证（2FA / TOTP）</h3>
               <span
-                class="badge-sm"
+                class="pill"
                 :class="state.totpEnabled ? 'ok' : 'muted'"
               >
                 {{ state.totpEnabled ? "已开启" : "未开启" }}
@@ -1892,7 +2415,7 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
               <button v-if="!totpSetup" type="button" @click="startTOTPSetup">
                 <QrCode aria-hidden="true" />生成绑定二维码
               </button>
-              <div v-else class="share-box">
+              <div v-else class="inset-panel">
                 <div class="share-body">
                   <svg
                     class="qr"
@@ -1914,14 +2437,19 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                       :y="pt.y"
                       width="1"
                       height="1"
-                      fill="#1f2328"
+                      fill="#111827"
                     />
                   </svg>
                   <div class="share-info">
                     <label
                       >手动输入密钥（Base32）
                       <div class="row input-group">
-                        <input type="text" :value="totpSetup.secret" readonly />
+                        <input
+                          type="text"
+                          class="mono"
+                          :value="totpSetup.secret"
+                          readonly
+                        />
                         <button
                           type="button"
                           @click="copyText(totpSetup!.secret, '已复制 2FA 密钥')"
@@ -1933,6 +2461,7 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                     <label
                       >输入验证器显示的 6 位验证码<input
                         type="text"
+                        class="mono"
                         inputmode="numeric"
                         maxlength="6"
                         v-model="totpEnableCode"
@@ -1958,13 +2487,14 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
             <template v-else>
               <div class="pair">
                 <label
-                  >当前管理员口令<input
+                  >当前管理员密码<input
                     type="password"
                     v-model="totpDisablePwd"
                 /></label>
                 <label
                   >当前 6 位动态验证码<input
                     type="text"
+                    class="mono"
                     inputmode="numeric"
                     maxlength="6"
                     v-model="totpDisableCode"
@@ -1990,7 +2520,7 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
             </div>
             <p class="hint">
               备份包含代理入口、全部账号及密码、网站设置和面板路径，并附带
-              SHA-256 校验；不包含管理员口令哈希与 2FA 密钥，恢复不会锁死登录。
+              SHA-256 校验；不包含管理员用户名、口令哈希与 2FA 密钥，恢复不会锁死登录。
             </p>
             <div class="row" style="margin-bottom: 14px">
               <button type="button" class="primary" @click="downloadBackup">
@@ -2034,14 +2564,16 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                   {{ item.action }} · {{ item.detail }}</span
                 >
               </div>
-              <small>{{ item.time }} · {{ item.ip }}</small>
+              <span class="audit-meta mono">{{ item.time }} · {{ item.ip }}</span>
             </div>
           </section>
         </template>
       </fieldset>
 
       <footer class="main-foot">
-        <span>n-ui {{ state.panelVersion }} · {{ state.platform }}</span>
+        <span class="mono"
+          >n-ui {{ state.panelVersion }} · {{ state.platform }}</span
+        >
       </footer>
     </main>
   </div>

@@ -80,7 +80,7 @@ func TestProxyLogin(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("NAVIE_PROXY_HOST", tc.proxyEnv)
-			r := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/login", strings.NewReader(`{"Password":"test-password"}`))
+			r := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/login", strings.NewReader(`{"Username":"admin","Password":"test-password"}`))
 			r.Host = tc.host
 			r.Header.Set("X-Navie", "1")
 			if tc.origin != "" {
@@ -130,7 +130,7 @@ func TestTrustedProxyClientIP(t *testing.T) {
 	set("admin", string(pw))
 
 	makeReq := func(remote, cfIP, xff, xri string) *http.Request {
-		r := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/login", strings.NewReader(`{"Password":"wrong"}`))
+		r := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/login", strings.NewReader(`{"Username":"admin","Password":"wrong"}`))
 		r.RemoteAddr = remote
 		r.Header.Set("X-Navie", "1")
 		if cfIP != "" {
@@ -173,7 +173,7 @@ func TestTrustedProxyClientIP(t *testing.T) {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, makeReq("127.0.0.1:4000", "", "198.51.100.10", ""))
 	}
-	rA := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/login", strings.NewReader(`{"Password":"test-password"}`))
+	rA := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/login", strings.NewReader(`{"Username":"admin","Password":"test-password"}`))
 	rA.RemoteAddr = "127.0.0.1:4000"
 	rA.Header.Set("X-Navie", "1")
 	rA.Header.Set("X-Forwarded-For", "198.51.100.10")
@@ -182,7 +182,7 @@ func TestTrustedProxyClientIP(t *testing.T) {
 	if wA.Code != 400 || !strings.Contains(wA.Body.String(), "登录尝试过多") {
 		t.Fatalf("client A should be locked out: %d %s", wA.Code, wA.Body.String())
 	}
-	rB := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/login", strings.NewReader(`{"Password":"test-password"}`))
+	rB := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/login", strings.NewReader(`{"Username":"admin","Password":"test-password"}`))
 	rB.RemoteAddr = "127.0.0.1:4000"
 	rB.Header.Set("X-Navie", "1")
 	rB.Header.Set("X-Forwarded-For", "198.51.100.20")
