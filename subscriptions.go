@@ -7,12 +7,101 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
 // Subscription URLs live outside the panel prefix so moving the admin UI does not break clients.
 const subscriptionPrefix = "/s/"
+
+type singboxLog struct {
+	Level     string `json:"level"`
+	Timestamp bool   `json:"timestamp"`
+}
+
+type singboxDNSServer struct {
+	Tag    string `json:"tag"`
+	Type   string `json:"type"`
+	Server string `json:"server,omitempty"`
+	Detour string `json:"detour,omitempty"`
+}
+
+type singboxDNS struct {
+	Servers []singboxDNSServer `json:"servers"`
+	Final   string             `json:"final"`
+}
+
+type singboxTunInbound struct {
+	Type        string   `json:"type"`
+	Tag         string   `json:"tag"`
+	Address     []string `json:"address"`
+	AutoRoute   bool     `json:"auto_route"`
+	StrictRoute bool     `json:"strict_route"`
+}
+
+type singboxMixedInbound struct {
+	Type       string `json:"type"`
+	Tag        string `json:"tag"`
+	Listen     string `json:"listen"`
+	ListenPort int    `json:"listen_port"`
+}
+
+type singboxSelectorOutbound struct {
+	Type      string   `json:"type"`
+	Tag       string   `json:"tag"`
+	Outbounds []string `json:"outbounds"`
+	Default   string   `json:"default"`
+}
+
+type singboxTLS struct {
+	Enabled    bool   `json:"enabled"`
+	ServerName string `json:"server_name"`
+}
+
+type singboxNaiveOutbound struct {
+	Type                  string     `json:"type"`
+	Tag                   string     `json:"tag"`
+	Server                string     `json:"server"`
+	ServerPort            int        `json:"server_port"`
+	Username              string     `json:"username"`
+	Password              string     `json:"password"`
+	QUIC                  bool       `json:"quic,omitempty"`
+	QUICCongestionControl string     `json:"quic_congestion_control,omitempty"`
+	TLS                   singboxTLS `json:"tls"`
+}
+
+type singboxDirectOutbound struct {
+	Type string `json:"type"`
+	Tag  string `json:"tag"`
+}
+
+type singboxRouteRule struct {
+	Action      string `json:"action,omitempty"`
+	Protocol    string `json:"protocol,omitempty"`
+	IPIsPrivate bool   `json:"ip_is_private,omitempty"`
+	Outbound    string `json:"outbound,omitempty"`
+}
+
+type singboxDomainResolver struct {
+	Server string `json:"server"`
+}
+
+type singboxRoute struct {
+	Rules                 []singboxRouteRule    `json:"rules"`
+	Final                 string                `json:"final"`
+	AutoDetectInterface   bool                  `json:"auto_detect_interface"`
+	DefaultDomainResolver singboxDomainResolver `json:"default_domain_resolver"`
+}
+
+type singboxDocument struct {
+	Log       singboxLog   `json:"log"`
+	DNS       singboxDNS   `json:"dns"`
+	Inbounds  []any        `json:"inbounds"`
+	Outbounds []any        `json:"outbounds"`
+	Route     singboxRoute `json:"route"`
+}
 
 func subscriptionPath(id string, rotate bool) (string, error) {
 	cfg, err := current()
@@ -48,6 +137,139 @@ func subscriptionPath(id string, rotate bool) (string, error) {
 	return subscriptionPrefix + key, nil
 }
 
+func validateExternalOrigin(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil ||
+		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return "", errors.New("请输入完整外部 HTTPS 地址，例如 https://panel.example.org:8888")
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" || host == "localhost" {
+		return "", errors.New("外部面板地址不能使用本机回环地址，请填写客户端可访问的 HTTPS 域名或地址")
+	}
+	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsUnspecified()) {
+		return "", errors.New("外部面板地址不能使用本机回环地址，请填写客户端可访问的 HTTPS 域名或地址")
+	}
+	if p := u.Port(); p != "" && !validPort(p, 1) {
+		return "", errors.New("外部面板地址端口无效")
+	}
+	return "https://" + u.Host, nil
+}
+
+func singboxImportURI(remoteURL, label string) string {
+	return "sing-box://import-remote-profile?url=" + url.QueryEscape(remoteURL) + "#" + url.PathEscape(label)
+}
+
+// buildSingboxConfig builds a sing-box 1.13+ client profile with zero deprecated fields.
+func buildSingboxConfig(c Config, a Account, preferredProto string, includeTUN bool) singboxDocument {
+	host := strings.ToLower(strings.TrimSpace(c.Domain))
+	label := a.Remark
+	if label == "" {
+		label = a.Name
+	}
+	protocols := []string{"https"}
+	if c.QUIC {
+		protocols = append(protocols, "quic")
+	}
+	wantProto := strings.ToLower(strings.TrimSpace(preferredProto))
+	if wantProto != "quic" || !c.QUIC {
+		wantProto = "https"
+	}
+
+	var nodeTags []string
+	var nodeOutbounds []any
+	defaultTag := ""
+	for _, p := range protocols {
+		tag := label + " · " + strings.ToUpper(p)
+		nodeTags = append(nodeTags, tag)
+		if p == wantProto {
+			defaultTag = tag
+		}
+		node := singboxNaiveOutbound{
+			Type:       "naive",
+			Tag:        tag,
+			Server:     host,
+			ServerPort: c.Port,
+			Username:   a.Name,
+			Password:   a.Password,
+			TLS: singboxTLS{
+				Enabled:    true,
+				ServerName: host,
+			},
+		}
+		if p == "quic" {
+			node.QUIC = true
+			node.QUICCongestionControl = "bbr"
+		}
+		nodeOutbounds = append(nodeOutbounds, node)
+	}
+	if defaultTag == "" && len(nodeTags) > 0 {
+		defaultTag = nodeTags[0]
+	}
+
+	var inbounds []any
+	if includeTUN {
+		inbounds = append(inbounds, singboxTunInbound{
+			Type:        "tun",
+			Tag:         "tun-in",
+			Address:     []string{"172.19.0.1/30", "fdfe:dcba:9876::1/126"},
+			AutoRoute:   true,
+			StrictRoute: true,
+		})
+	}
+	inbounds = append(inbounds, singboxMixedInbound{
+		Type:       "mixed",
+		Tag:        "mixed-in",
+		Listen:     "127.0.0.1",
+		ListenPort: 7890,
+	})
+
+	outbounds := make([]any, 0, len(nodeOutbounds)+2)
+	outbounds = append(outbounds, singboxSelectorOutbound{
+		Type:      "selector",
+		Tag:       "n-ui",
+		Outbounds: nodeTags,
+		Default:   defaultTag,
+	})
+	outbounds = append(outbounds, nodeOutbounds...)
+	outbounds = append(outbounds, singboxDirectOutbound{
+		Type: "direct",
+		Tag:  "direct",
+	})
+
+	return singboxDocument{
+		Log: singboxLog{Level: "info", Timestamp: true},
+		DNS: singboxDNS{
+			Servers: []singboxDNSServer{
+				{Tag: "local", Type: "local"},
+				{Tag: "remote", Type: "https", Server: "1.1.1.1", Detour: "n-ui"},
+			},
+			Final: "remote",
+		},
+		Inbounds:  inbounds,
+		Outbounds: outbounds,
+		Route: singboxRoute{
+			Rules: []singboxRouteRule{
+				{Action: "sniff"},
+				{Protocol: "dns", Action: "hijack-dns"},
+				{IPIsPrivate: true, Outbound: "direct"},
+			},
+			Final:                 "n-ui",
+			AutoDetectInterface:   true,
+			DefaultDomainResolver: singboxDomainResolver{Server: "local"},
+		},
+	}
+}
+
+func singboxProfileJSON(c Config, a Account, preferredProto string, includeTUN bool) ([]byte, error) {
+	doc := buildSingboxConfig(c, a, preferredProto, includeTUN)
+	return json.MarshalIndent(doc, "", "  ")
+}
+
 func clashProfile(c Config, a Account) string {
 	quote := func(s string) string { b, _ := json.Marshal(s); return string(b) }
 	label := a.Remark
@@ -75,8 +297,23 @@ func serveSubscription(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "请通过 HTTPS 或同机 HTTPS 反代访问订阅", http.StatusForbidden)
 		return
 	}
-	key := strings.TrimPrefix(r.URL.Path, subscriptionPrefix)
-	if r.Method != http.MethodGet || len(key) != 64 {
+	if r.Method != http.MethodGet {
+		http.NotFound(w, r)
+		return
+	}
+	rawKey := strings.TrimPrefix(r.URL.Path, subscriptionPrefix)
+	asSingbox := false
+	key := rawKey
+	if strings.HasSuffix(rawKey, ".json") {
+		asSingbox = true
+		key = strings.TrimSuffix(rawKey, ".json")
+	} else {
+		f := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+		if f == "singbox" || f == "sing-box" {
+			asSingbox = true
+		}
+	}
+	if !match("[a-f0-9]{64}", key) {
 		http.NotFound(w, r)
 		return
 	}
@@ -94,8 +331,20 @@ func serveSubscription(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, a := range cfg.Accounts {
 		if a.ID == id && active(a) {
-			w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
 			w.Header().Set("Referrer-Policy", "no-referrer")
+			if asSingbox {
+				proto := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("proto")))
+				includeTUN := strings.TrimSpace(r.URL.Query().Get("tun")) != "0"
+				payload, mErr := singboxProfileJSON(cfg, a, proto, includeTUN)
+				if mErr != nil {
+					http.Error(w, "生成 sing-box 配置失败", 500)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				_, _ = w.Write(payload)
+				return
+			}
+			w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
 			fmt.Fprint(w, clashProfile(cfg, a))
 			return
 		}

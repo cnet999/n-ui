@@ -1350,6 +1350,13 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 		if err != nil {
 			return nil, err
 		}
+		format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+		if format == "" {
+			format = "generic"
+		}
+		if format != "generic" && format != "singbox" {
+			return nil, errors.New("不支持的导出格式")
+		}
 		proto := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("proto")))
 		if proto == "" {
 			proto = "https"
@@ -1362,14 +1369,60 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 		}
 		for _, a := range c.Accounts {
 			if a.Name == r.URL.Query().Get("name") && active(a) {
-				proxyURL := fmt.Sprintf("%s://%s:%s@%s:%d", proto, a.Name, a.Password, c.Domain, c.Port)
 				label := a.Remark
 				if label == "" {
 					label = a.Name
 				}
+				if format == "singbox" {
+					includeTUN := strings.TrimSpace(r.URL.Query().Get("tun")) != "0"
+					doc := buildSingboxConfig(c, a, proto, includeTUN)
+					res := map[string]any{
+						"format":  "singbox",
+						"proto":   proto,
+						"quic":    c.QUIC,
+						"tun":     includeTUN,
+						"singbox": doc,
+					}
+					rawOrigin := strings.TrimSpace(r.URL.Query().Get("origin"))
+					if rawOrigin == "" {
+						res["needOrigin"] = true
+						return res, nil
+					}
+					origin, err := validateExternalOrigin(rawOrigin)
+					if err != nil {
+						return nil, err
+					}
+					subPath, err := subscriptionPath(a.ID, false)
+					if err != nil {
+						return nil, err
+					}
+					remoteURL := origin + subPath + ".json"
+					q := url.Values{}
+					if proto == "quic" {
+						q.Set("proto", "quic")
+					}
+					if !includeTUN {
+						q.Set("tun", "0")
+					}
+					if len(q) > 0 {
+						remoteURL += "?" + q.Encode()
+					}
+					uri := singboxImportURI(remoteURL, label)
+					qr, qrErr := encodeQR(uri)
+					res["needOrigin"] = false
+					res["remoteUrl"] = remoteURL
+					res["uri"] = uri
+					res["qr"] = qr
+					if qrErr != nil {
+						res["qrError"] = qrErr.Error()
+					}
+					return res, nil
+				}
+				proxyURL := fmt.Sprintf("%s://%s:%s@%s:%d", proto, a.Name, a.Password, c.Domain, c.Port)
 				uri := fmt.Sprintf("naive+%s://%s:%s@%s:%d?padding=true#%s", proto, a.Name, a.Password, c.Domain, c.Port, url.PathEscape(label))
 				qr, qrErr := encodeQR(uri)
 				res := map[string]any{
+					"format": "generic",
 					"listen": "socks://127.0.0.1:1080",
 					"proxy":  proxyURL,
 					"uri":    uri,

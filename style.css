@@ -1409,10 +1409,17 @@ section,
   color: var(--ink);
 }
 
+.share-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .share-body {
   display: flex;
   gap: 18px;
-  align-items: center;
+  align-items: flex-start;
   flex-wrap: wrap;
   margin-top: 12px;
 }
@@ -1447,7 +1454,17 @@ section,
 }
 
 .share-info label {
-  margin: 0 0 12px;
+  margin: 0 0 10px;
+}
+
+.share-tun-toggle {
+  margin: 10px 0 12px !important;
+  font-size: 12.5px;
+  color: var(--ink-2);
+}
+
+.share-actions {
+  margin-bottom: 8px;
 }
 
 /* ==================== Browser Frame Site Preview ==================== */

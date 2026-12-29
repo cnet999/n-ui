@@ -63,13 +63,19 @@ type TaskStatus = {
 
 type ExportData = {
   accountName: string;
-  listen: string;
-  proxy: string;
-  uri: string;
-  qr: string[] | null;
+  format: "generic" | "singbox";
+  listen?: string;
+  proxy?: string;
+  uri?: string;
+  remoteUrl?: string;
+  qr?: string[] | null;
   qrError?: string;
   proto: "https" | "quic";
   quic: boolean;
+  tun?: boolean;
+  singbox?: Record<string, any>;
+  needOrigin?: boolean;
+  originInput?: string;
 };
 
 type AuditEntry = {
@@ -187,6 +193,11 @@ const adminUserInput = ref(""),
 
 const editorRevision = ref("");
 const editorBaseline = ref("");
+
+// Shared external HTTPS panel origin (remembered across Clash & sing-box drawers in this session)
+const externalOrigin = ref(
+  location.protocol === "https:" && !isLoopbackHost ? location.origin : "",
+);
 
 // Inline Clash subscription drawer (zero native window.prompt)
 const subscription = ref<{
@@ -916,6 +927,19 @@ function parseExternalOrigin(raw: string): string | null {
     ) {
       return null;
     }
+    const host = parsed.hostname.toLowerCase();
+    if (
+      !host ||
+      host === "localhost" ||
+      host === "0.0.0.0" ||
+      host === "[::1]" ||
+      host === "::1" ||
+      host === "::" ||
+      host === "[::]" ||
+      /^127\./.test(host)
+    ) {
+      return null;
+    }
     return parsed.origin;
   } catch {
     return null;
@@ -926,9 +950,9 @@ function manageSubscription(a: User, rotate = false) {
   if (!a.ID) return;
   if (location.protocol !== "https:" || isLoopbackHost) {
     const saved =
-      subscription.value?.id === a.ID && subscription.value.originInput
-        ? subscription.value.originInput
-        : "";
+      (subscription.value?.id === a.ID && subscription.value.originInput) ||
+      externalOrigin.value ||
+      "";
     if (!saved || !parseExternalOrigin(saved)) {
       subscription.value = {
         id: a.ID,
@@ -948,7 +972,10 @@ function finishSubscription(a: User, rawOrigin: string, rotate: boolean) {
   if (!a.ID) return;
   const origin = parseExternalOrigin(rawOrigin);
   if (!origin) {
-    setFeedback("请输入完整 HTTPS 地址，例如 https://panel.example.org:8888", true);
+    setFeedback(
+      "请输入完整外部 HTTPS 地址（非本机回环），例如 https://panel.example.org:8888",
+      true,
+    );
     return;
   }
   if (
@@ -966,6 +993,7 @@ function finishSubscription(a: User, rawOrigin: string, rotate: boolean) {
         "?id=" +
         encodeURIComponent(a.ID!),
     );
+    externalOrigin.value = origin;
     const url = new URL(path, origin).href;
     subscription.value = {
       id: a.ID!,
@@ -973,6 +1001,13 @@ function finishSubscription(a: User, rawOrigin: string, rotate: boolean) {
       needOrigin: false,
       originInput: origin,
     };
+    if (
+      rotate &&
+      exportBox.value?.format === "singbox" &&
+      exportBox.value.accountName === a.Name
+    ) {
+      exportBox.value = null;
+    }
     await copyText(
       url,
       rotate ? "已重置并复制新订阅链接" : "已复制 Clash 订阅链接",
@@ -980,32 +1015,90 @@ function finishSubscription(a: User, rawOrigin: string, rotate: boolean) {
   });
 }
 
-function openExport(a: User, proto: "https" | "quic" = "https") {
+function openExport(
+  a: User,
+  proto: "https" | "quic" = "https",
+  format: "generic" | "singbox" = "generic",
+  opts?: { tun?: boolean; origin?: string },
+) {
+  const sameBox = exportBox.value?.accountName === a.Name;
+  const tun = opts?.tun ?? (sameBox ? exportBox.value?.tun !== false : true);
+  const resolvedOrigin =
+    format === "singbox"
+      ? opts?.origin !== undefined
+        ? opts.origin
+        : externalOrigin.value
+      : "";
   job("生成配置", async () => {
-    const data = await api(
-      "export?name=" +
-        encodeURIComponent(a.Name) +
-        "&proto=" +
-        encodeURIComponent(proto),
+    const params = new URLSearchParams({
+      name: a.Name,
+      proto,
+      format,
+    });
+    if (format === "singbox") {
+      params.set("tun", tun ? "1" : "0");
+      if (resolvedOrigin) params.set("origin", resolvedOrigin);
+    }
+    const data = await api("export?" + params.toString());
+    exportBox.value = {
+      accountName: a.Name,
+      format,
+      tun,
+      originInput:
+        resolvedOrigin ||
+        (sameBox ? exportBox.value?.originInput : "") ||
+        externalOrigin.value ||
+        "",
+      ...data,
+    };
+  });
+}
+
+function applySingboxOrigin(a: User) {
+  if (!exportBox.value) return;
+  const origin = parseExternalOrigin(exportBox.value.originInput || "");
+  if (!origin) {
+    setFeedback(
+      "请输入完整外部 HTTPS 地址（非本机回环），例如 https://panel.example.org:8888",
+      true,
     );
-    exportBox.value = { accountName: a.Name, ...data };
+    return;
+  }
+  externalOrigin.value = origin;
+  openExport(a, exportBox.value.proto, "singbox", {
+    tun: exportBox.value.tun !== false,
+    origin,
   });
 }
 
 function downloadExportJSON() {
   if (!exportBox.value) return;
-  const payload = {
-    listen: exportBox.value.listen,
-    proxy: exportBox.value.proxy,
-  };
+  const isSingbox = exportBox.value.format === "singbox";
+  const payload = isSingbox
+    ? exportBox.value.singbox
+    : {
+        listen: exportBox.value.listen,
+        proxy: exportBox.value.proxy,
+      };
+  if (!payload) return;
   const link = document.createElement("a");
   link.href = URL.createObjectURL(
     new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }),
   );
-  link.download = `${exportBox.value.accountName}-${exportBox.value.proto}.json`;
+  link.download = isSingbox
+    ? `${exportBox.value.accountName}-singbox-${exportBox.value.proto}.json`
+    : `${exportBox.value.accountName}-${exportBox.value.proto}.json`;
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
   setFeedback("配置包含账号口令，请妥善保管", false);
+}
+
+function copyExportJSON() {
+  if (!exportBox.value?.singbox) return;
+  copyText(
+    JSON.stringify(exportBox.value.singbox, null, 2),
+    "已复制 sing-box JSON 配置",
+  );
 }
 
 function local(t: string) {
@@ -1972,22 +2065,40 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                   class="inset-panel"
                 >
                   <div class="line">
-                    <div class="seg-tabs">
-                      <button
-                        type="button"
-                        :class="{ primary: exportBox.proto === 'https' }"
-                        @click="openExport(a, 'https')"
-                      >
-                        HTTPS (H2)
-                      </button>
-                      <button
-                        type="button"
-                        :class="{ primary: exportBox.proto === 'quic' }"
-                        :disabled="!state.config.QUIC"
-                        @click="openExport(a, 'quic')"
-                      >
-                        QUIC (H3)
-                      </button>
+                    <div class="share-controls">
+                      <div class="seg-tabs" role="tablist" aria-label="客户端格式">
+                        <button
+                          type="button"
+                          :class="{ primary: exportBox.format !== 'singbox' }"
+                          @click="openExport(a, exportBox.proto, 'generic')"
+                        >
+                          通用客户端
+                        </button>
+                        <button
+                          type="button"
+                          :class="{ primary: exportBox.format === 'singbox' }"
+                          @click="openExport(a, exportBox.proto, 'singbox')"
+                        >
+                          sing-box
+                        </button>
+                      </div>
+                      <div class="seg-tabs" role="tablist" aria-label="传输协议">
+                        <button
+                          type="button"
+                          :class="{ primary: exportBox.proto === 'https' }"
+                          @click="openExport(a, 'https', exportBox.format)"
+                        >
+                          HTTPS (H2)
+                        </button>
+                        <button
+                          type="button"
+                          :class="{ primary: exportBox.proto === 'quic' }"
+                          :disabled="!state.config.QUIC"
+                          @click="openExport(a, 'quic', exportBox.format)"
+                        >
+                          QUIC (H3)
+                        </button>
+                      </div>
                     </div>
                     <button
                       type="button"
@@ -1999,7 +2110,9 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                       <X aria-hidden="true" />
                     </button>
                   </div>
-                  <div class="share-body">
+
+                  <!-- Generic Client Export -->
+                  <div v-if="exportBox.format !== 'singbox'" class="share-body">
                     <svg
                       v-if="exportBox.qr && exportBox.qr.length"
                       class="qr"
@@ -2041,7 +2154,7 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                         <button
                           type="button"
                           class="primary"
-                          @click="copyText(exportBox.uri, '已复制分享链接')"
+                          @click="copyText(exportBox.uri || '', '已复制分享链接')"
                         >
                           <Copy aria-hidden="true" />复制链接
                         </button>
@@ -2049,6 +2162,150 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                           <Download aria-hidden="true" />下载 JSON
                         </button>
                       </div>
+                    </div>
+                  </div>
+
+                  <!-- sing-box 1.13+ Export (QR Remote Profile + Offline JSON) -->
+                  <div v-else class="share-body">
+                    <svg
+                      v-if="!exportBox.needOrigin && exportBox.qr && exportBox.qr.length"
+                      class="qr"
+                      :viewBox="`0 0 ${exportBox.qr.length + 8} ${exportBox.qr.length + 8}`"
+                      shape-rendering="crispEdges"
+                      aria-label="sing-box 分享二维码"
+                    >
+                      <rect
+                        x="0"
+                        y="0"
+                        :width="exportBox.qr.length + 8"
+                        :height="exportBox.qr.length + 8"
+                        fill="#ffffff"
+                      />
+                      <rect
+                        v-for="(pt, idx) in qrRects(exportBox.qr)"
+                        :key="idx"
+                        :x="pt.x"
+                        :y="pt.y"
+                        width="1"
+                        height="1"
+                        fill="#111827"
+                      />
+                    </svg>
+                    <div v-else class="qr-fallback">
+                      {{
+                        exportBox.needOrigin
+                          ? "填写外部 HTTPS 地址后生成 sing-box 扫码二维码"
+                          : exportBox.qrError || "内容过长，未生成二维码"
+                      }}
+                    </div>
+                    <div class="share-info">
+                      <template v-if="exportBox.needOrigin">
+                        <label
+                          >外部面板 HTTPS 地址（用于 sing-box 扫码导入）
+                          <div class="row input-group">
+                            <input
+                              type="url"
+                              class="mono"
+                              v-model.trim="exportBox.originInput"
+                              placeholder="https://panel.example.org:8888"
+                            />
+                            <button
+                              type="button"
+                              class="primary"
+                              @click="applySingboxOrigin(a)"
+                            >
+                              生成二维码
+                            </button>
+                          </div>
+                        </label>
+                        <p class="hint">
+                          官方 sing-box 客户端（1.13+）扫码需通过外部 HTTPS 地址拉取远程配置；下方的 JSON 下载与复制无需外部地址，可离线直接使用。
+                        </p>
+                      </template>
+                      <template v-else>
+                        <label
+                          >sing-box 扫码导入链接（{{ exportBox.proto.toUpperCase() }}）
+                          <input
+                            type="text"
+                            class="mono"
+                            :value="exportBox.uri"
+                            readonly
+                            @focus="($event.target as HTMLInputElement).select()"
+                          />
+                        </label>
+                        <label
+                          >sing-box 远程配置 JSON 地址
+                          <input
+                            type="text"
+                            class="mono"
+                            :value="exportBox.remoteUrl"
+                            readonly
+                            @focus="($event.target as HTMLInputElement).select()"
+                          />
+                        </label>
+                        <div class="row share-actions">
+                          <button
+                            type="button"
+                            class="primary"
+                            @click="
+                              copyText(
+                                exportBox.uri || '',
+                                '已复制 sing-box 导入链接',
+                              )
+                            "
+                          >
+                            <Copy aria-hidden="true" />复制导入链接
+                          </button>
+                          <button
+                            type="button"
+                            @click="
+                              copyText(
+                                exportBox.remoteUrl || '',
+                                '已复制远程配置地址',
+                              )
+                            "
+                          >
+                            <Link2 aria-hidden="true" />复制配置地址
+                          </button>
+                          <button
+                            v-if="isLoopbackHost || !isSecureContextUI"
+                            type="button"
+                            @click="exportBox.needOrigin = true"
+                          >
+                            修改外部地址
+                          </button>
+                        </div>
+                      </template>
+
+                      <label class="toggle-row compact share-tun-toggle">
+                        <input
+                          type="checkbox"
+                          class="switch"
+                          :checked="exportBox.tun !== false"
+                          @change="
+                            openExport(a, exportBox.proto, 'singbox', {
+                              tun: ($event.target as HTMLInputElement).checked,
+                            })
+                          "
+                        />
+                        <span>包含 TUN 虚拟网卡（手机 / 桌面客户端推荐；关闭后仅开放本地 127.0.0.1:7890 端口）</span>
+                      </label>
+
+                      <div class="row share-actions">
+                        <button
+                          type="button"
+                          :class="{ primary: exportBox.needOrigin }"
+                          @click="downloadExportJSON"
+                        >
+                          <Download aria-hidden="true" />下载 sing-box JSON
+                        </button>
+                        <button type="button" @click="copyExportJSON">
+                          <Copy aria-hidden="true" />复制 JSON
+                        </button>
+                      </div>
+                      <p class="hint">
+                        适用于 sing-box 1.13+ 客户端（Android / iOS / macOS / Windows / Linux），请确保代理域名证书受客户端信任。
+                      </p>
                     </div>
                   </div>
                 </div>

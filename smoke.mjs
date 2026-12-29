@@ -76,7 +76,7 @@ try {
   await page.getByLabel('管理员密码').fill(pwd)
   await click('登录')
   await page.locator('.hero').waitFor()
-  await page.locator('.line', { hasText: '面板版本' }).getByText('1.7.0').waitFor()
+  await page.locator('.line', { hasText: '面板版本' }).getByText('1.8.0').waitFor()
   await page.locator('.line', { hasText: '管理员账号' }).getByText(initUser).waitFor()
   await page.locator('.line', { hasText: 'UDP 端口 (QUIC)' }).waitFor()
 

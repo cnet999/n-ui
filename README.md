@@ -1,4 +1,4 @@
-# n-ui (navie) 1.7.0
+# n-ui (navie) 1.8.0
 
 适用于启用 `systemd` 的 **Debian / Ubuntu** 服务器，支持 **AMD64** 与 **ARM64**。
 
@@ -21,7 +21,7 @@ apt-get update && apt-get install -y ca-certificates curl
 ### 2. 一键安装 / 升级
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/cnet999/n-ui/v1.7.0/deploy.sh | bash
+curl -fsSL https://raw.githubusercontent.com/cnet999/n-ui/v1.8.0/deploy.sh | bash
 ```
 
 安装脚本会自动识别架构、校验发布包 SHA-256、按需检查系统依赖（依赖已齐备时跳过 `apt-get update` 直接完成升级，且在使用 `sudo` 时保留常见代理环境变量）、创建独立隔离账号（`navie` 与 `navie-core`）、安装 `n-ui` 快捷管理菜单并注册 systemd 服务。
@@ -106,9 +106,11 @@ sudo navie tools
 
 配置保存并生效后，在 **「代理与账号」** 点击对应账号的 **「分享 / 导出」**，即可展开分享面板：
 
-* 可在 **HTTPS (H2)** 与 **QUIC (H3)**（已开启 QUIC 时）之间切换协议；
-* 直接使用移动端客户端扫描页面生成的 **二维码**，或点击 **「复制链接」** 导入图形客户端；
-* 点击 **「下载 JSON」** 获取命令行客户端配置文件（包含 `listen` 与 `proxy` 字段），启动后将本地代理指向 `socks5://127.0.0.1:1080`。
+* 可在 **「通用客户端」** 与 **「sing-box」** 两种客户端格式以及 **HTTPS (H2)** / **QUIC (H3)**（已开启 QUIC 时）协议之间自由切换；
+* **通用客户端**：使用移动端客户端扫描页面生成的 **二维码**、点击 **「复制链接」** 导入图形客户端，或点击 **「下载 JSON」** 获取命令行客户端配置（将本地代理指向 `socks5://127.0.0.1:1080`）；
+* **sing-box 客户端（需 sing-box 1.13+）**：
+  * **离线 JSON 导出**：无需外部面板域名，点击 **「下载 sing-box JSON」** 或 **「复制 JSON」** 即可获取完整配置（默认包含 TUN 与本地 `127.0.0.1:7890` Mixed 端口，也可取消勾选 TUN 导出仅本地端口配置用于无 root 命令行运行）；
+  * **扫码导入二维码**：通过外部 HTTPS 入口访问面板（或填写外部面板 HTTPS 地址）后，自动生成官方 `sing-box://import-remote-profile` 扫码二维码与远程 JSON 订阅地址（`/s/<密钥>.json`），支持在 Android / iOS / macOS 官方 sing-box 客户端中直接扫码导入并一键切换 HTTPS / QUIC 节点。
 
 ---
 
@@ -163,8 +165,12 @@ sudo n-ui
 * **首次 443 自动签发提示证书仍在签发中**：请确认域名的 A/AAAA 记录已指向本机公网 IP、安全组与防火墙已放行 TCP 443（及 80），等待 10–30 秒后刷新「概览」页查看证书到期日期。
 * **查看完整日志**：执行 `sudo navie logs`，或按服务分别查看 `journalctl -u navie -u navie-core -u navie-sync -u navie-renew -n 100 --no-pager`。
 
-## Clash 远程订阅
+## Clash / sing-box 远程订阅
 
-通过客户端可访问的面板 HTTPS 入口登录，在「代理与账号」保存并启用账号，点击「复制 Clash 订阅」。在 Clash Verge Rev 的「订阅」中粘贴地址，导入并选中配置。需要支持对应出站协议的 Mihomo v1.19.36 或更新版本。每个账号默认提供 HTTPS 节点，开启 QUIC 时额外提供 QUIC 节点。客户端会校验证书，请为代理域名配置客户端信任的证书。
+通过客户端可访问的面板 HTTPS 入口登录，在「代理与账号」保存并启用账号：
+* **Clash 订阅**：点击 **「复制 Clash 订阅」**，在 Clash Verge Rev 的「订阅」中粘贴地址导入（需 Mihomo v1.19.36 或更新版本）；
+* **sing-box 远程配置与扫码**：点击 **「分享 / 导出」** 并切换至 **「sing-box」**，扫码导入或复制远程 JSON 地址（`/s/<密钥>.json`，需 sing-box v1.13.0 或更新版本）。
 
-订阅使用独立路径 /s/ 和每个账号的随机密钥。使用 Lucky 时，将该路径也转发至面板，保留外部 HTTPS 端口。将链接视为密码，避免在反代访问日志中记录订阅路径。重置链接只影响该账号的后续刷新。要停用已下载的节点，请停用账号或更换账号密码。账号停用、到期或删除后，原链接无法拉取配置。链接密钥不随配置 JSON 备份导出。
+每个账号默认提供 HTTPS 节点，开启 QUIC 时额外提供 QUIC 节点。客户端会校验证书，请为代理域名配置客户端信任的证书。
+
+两种格式共用独立路径 `/s/` 和每个账号的随机密钥。使用 Lucky 时，将该路径转发至面板并保留外部 HTTPS 端口即可同时支持 Clash 与 sing-box 远程配置。将链接视为密码，避免在反代访问日志中记录订阅路径。重置链接会同时使该账号旧的 Clash 与 sing-box 订阅链接失效，仅影响后续刷新；要停用已下载的节点，请停用账号或更换账号密码。账号停用、到期或删除后，原链接无法拉取配置。链接密钥不随配置 JSON 备份导出。
