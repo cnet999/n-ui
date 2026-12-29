@@ -767,7 +767,7 @@ function confirmEnableTOTP() {
       await syncMeta();
       await loadAudit();
     },
-    "两步验证已开启，下次登录需输入 6 位动态码",
+    "两步验证已开启，其他旧会话已注销，下次登录需输入 6 位动态码",
   );
 }
 

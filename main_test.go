@@ -1041,14 +1041,66 @@ func TestLoginConcurrentWithCredentialChange(t *testing.T) {
 	var setup struct{ Secret string }
 	_ = json.Unmarshal(sw.Body.Bytes(), &setup)
 	code, _ := totpCodeAt(setup.Secret, time.Now().Unix()/30)
-	if ew := post("totp/enable", `{"Code":"`+code+`"}`, "192.0.2.71", rotatedCookie2); ew.Code != 200 {
+	ew := post("totp/enable", `{"Code":"`+code+`"}`, "192.0.2.71", rotatedCookie2)
+	if ew.Code != 200 || len(ew.Result().Cookies()) != 1 {
 		close(resume3)
-		t.Fatalf("totp/enable failed: %d %s", ew.Code, ew.Body.String())
+		t.Fatalf("totp/enable failed or missed session rotation: %d %s", ew.Code, ew.Body.String())
 	}
 	close(resume3)
 
 	wPre2FA := <-pre2FALoginDone
 	if wPre2FA.Code != 409 || len(wPre2FA.Result().Cookies()) != 0 {
 		t.Fatalf("pre-2FA in-flight login must fail with 409 and no cookie, got %d cookies=%d", wPre2FA.Code, len(wPre2FA.Result().Cookies()))
+	}
+	// Sibling pre-2FA session must also be immediately invalidated while activating browser's rotated cookie stays valid.
+	if w := post("state", "", "192.0.2.74", freshNewCookie); w.Code != 401 {
+		t.Fatalf("sibling pre-2FA session must be revoked (401), got %d", w.Code)
+	}
+	if w := post("state", "", "192.0.2.71", ew.Result().Cookies()[0]); w.Code != 200 {
+		t.Fatalf("rotated cookie after 2FA activation must stay valid, got %d", w.Code)
+	}
+}
+
+func TestCompareSemverAndUpdateDecision(t *testing.T) {
+	cases := []struct {
+		local, remote string
+		want          string
+	}{
+		// Required 4 acceptance pairs (both bare and v-prefixed).
+		{"1.6.0", "1.5.0", "newer"},
+		{"v1.6.0", "v1.5.0", "newer"},
+		{"1.6.0", "1.6.0", "same"},
+		{"v1.6.0", "v1.6.0", "same"},
+		{"1.6.0", "1.7.0", "upgrade"},
+		{"v1.6.0", "v1.7.0", "upgrade"},
+		{"1.9.0", "1.10.0", "upgrade"},
+		{"v1.9.0", "v1.10.0", "upgrade"},
+		// Additional numeric & major/patch edge cases.
+		{"v1.10.0", "v1.9.9", "newer"},
+		{"v1.9.9", "v2.0.0", "upgrade"},
+		{"v2.0.0", "v1.99.99", "newer"},
+		{"v1.7.0", "v1.7.1", "upgrade"},
+		{"v1.7.10", "v1.7.9", "newer"},
+	}
+	for _, tc := range cases {
+		got, err := updateDecision(tc.local, tc.remote)
+		if err != nil {
+			t.Fatalf("updateDecision(%q, %q) unexpected error: %v", tc.local, tc.remote, err)
+		}
+		if got != tc.want {
+			t.Fatalf("updateDecision(%q, %q) = %q, want %q", tc.local, tc.remote, got, tc.want)
+		}
+	}
+	for _, bad := range [][2]string{
+		{"", "1.6.0"},
+		{"1.6", "1.7.0"},
+		{"1.6.0", "1.7.0.1"},
+		{"v1.6.0-rc1", "v1.7.0"},
+		{"v1.-1.0", "v1.7.0"},
+		{"abc", "v1.7.0"},
+	} {
+		if got, err := updateDecision(bad[0], bad[1]); err == nil {
+			t.Fatalf("expected error for invalid semver (%q, %q), got %q", bad[0], bad[1], got)
+		}
 	}
 }

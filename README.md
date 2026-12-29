@@ -1,4 +1,4 @@
-# n-ui (navie) 1.6.0
+# n-ui (navie) 1.7.0
 
 适用于启用 `systemd` 的 **Debian / Ubuntu** 服务器，支持 **AMD64** 与 **ARM64**。
 
@@ -21,7 +21,7 @@ apt-get update && apt-get install -y ca-certificates curl
 ### 2. 一键安装 / 升级
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/cnet999/n-ui/v1.6.0/deploy.sh | bash
+curl -fsSL https://raw.githubusercontent.com/cnet999/n-ui/v1.7.0/deploy.sh | bash
 ```
 
 安装脚本会自动识别架构、校验发布包 SHA-256、按需检查系统依赖（依赖已齐备时跳过 `apt-get update` 直接完成升级，且在使用 `sudo` 时保留常见代理环境变量）、创建独立隔离账号（`navie` 与 `navie-core`）、安装 `n-ui` 快捷管理菜单并注册 systemd 服务。
@@ -61,7 +61,7 @@ sudo navie tools
   然后在本地浏览器打开 `http://127.0.0.1:7891/`（如设置了自定义路径前缀，请访问 `sudo navie status` 显示的完整地址）。
 * **自定义面板路径前缀**：在 **「面板设置」** 中可设置类似 `/panel-abc/` 的访问路径，非该前缀的访问会直接返回 `404`，减少暴露面；保存后页面自动跳转。
 * **修改管理员登录用户名与密码**：在 **「面板设置」** 首位的「管理员登录账号与密码」卡片中，支持单独修改登录用户名（3–32 位字母、数字、`.`、`_`、`-`）、单独修改登录密码（12–72 字节）或同时修改；保存后自动注销其他登录会话。
-* **两步验证（2FA / TOTP）**：在 **「面板设置」** 点击「生成绑定二维码」，用 Google Authenticator / 2FAS / 1Password 等验证器扫码并输入 6 位动态码即可开启；此后登录需同时通过口令与 6 位动态码验证。
+* **两步验证（2FA / TOTP）**：在 **「面板设置」** 点击「生成绑定二维码」，用 Google Authenticator / 2FAS / 1Password 等验证器扫码并输入 6 位动态码即可开启；首次启用时会自动轮换当前浏览器会话并立即注销其他仅凭口令登录的旧会话，此后登录需同时通过口令与 6 位动态码验证。
 * **配置备份与恢复**：支持导出带 SHA-256 完整性校验的 JSON 备份文件（包含站点、账号与面板路径，**不包含**管理员口令哈希与 2FA 密钥，恢复不会锁死登录）；跨机恢复时若本地证书、ZIP 或核心尚未就绪，仅保存为草稿并展示待补清单，绝不干扰当前线上运行服务。
 * **登录与安全审计日志**：自动记录最近 100 条登录、改密、2FA 变更、路径变更与备份恢复记录。
 
@@ -99,7 +99,7 @@ sudo navie tools
 2. 按需勾选或关闭 **启用 HTTP/3 (QUIC) 协议**：开启时需在防火墙放行同端口 UDP（可在「概览」页查看 TCP 与 UDP 端口可用状态）；关闭后仅启用 HTTP/1.1 + HTTP/2。
 3. 在「代理账号」区域点击 **「添加账号」**：
    * 支持填写用户名、可选备注、自动随机生成密码、显隐切换与一键复制（密码 12–128 位，允许字母、数字及 `. _ ~ -`）。
-   * 支持本地时区到期时间与启停开关；停用、删除或到期后拒绝新连接，已有连接自然结束（如需立即断开所有连接，可在「核心管理」重启核心）；已有账号改名时密码留空会自动保留原密码。
+   * 支持本地时区到期时间与启停开关；停用、删除或到期后拒绝新连接，已有连接自然结束（如需立即断开所有连接，可在「核心管理」重启核心）；核心每次启动、重启或开机自启前都会由 `navie-sync.service` 先行同步并剔除停机期间已到期的账号（即使 `navie.service` 处于停止状态也会在监听前生效；若数据库损坏或配置校验失败则阻止核心启动），运行期间的定时到期撤销由 `navie.service` 负责；已有账号改名时密码留空会自动保留原密码。
 4. 点击右上角 **「保存并应用」**：自动进行语法预检、平滑重载与本地 HTTPS 探活，异常自动回滚。
 
 ### 6. 分享链接、扫码与客户端配置导出
@@ -147,8 +147,8 @@ sudo n-ui
 | `sudo navie reset-2fa` | 紧急关闭两步验证（2FA） |
 | `sudo navie reset-path` | 紧急将面板路径重置为 `/` |
 | `sudo navie tools` | 安装 `acme.sh` 与 Go 编译工具链 |
-| `sudo navie update` | 检查并升级到最新 Release 版本 |
-| `sudo navie logs` | 查看面板、核心与证书续期的最近 80 条日志 |
+| `sudo navie update` | 按主/次/补丁语义版本比较，仅当远端 Release 版本高于本地时升级（不会降级较新的本地安装） |
+| `sudo navie logs` | 查看面板、核心、启动前同步与证书续期的最近 80 条日志 |
 | `sudo navie start \| stop \| restart` | 启动 / 停止 / 重启 Web 管理面板 |
 | `sudo navie core-start \| core-stop \| core-restart` | 启动 / 停止 / 重启 代理核心 |
 | `sudo navie local \| proxy \| ip \| public ...` | 快捷切换面板访问入口 |
@@ -161,7 +161,7 @@ sudo n-ui
 * **提示 TCP 或 UDP 端口被占用**：运行 `ss -ltunp '( sport = :443 or sport = :80 )'` 查看占用进程；如 UDP 端口被占用可关闭 HTTP/3 (QUIC) 或更换端口。
 * **DNS 申请提示未找到插件**：确认已在服务器执行过 `sudo navie tools`，并核对服务商凭据权限是否包含该域名的 DNS 解析编辑权限。
 * **首次 443 自动签发提示证书仍在签发中**：请确认域名的 A/AAAA 记录已指向本机公网 IP、安全组与防火墙已放行 TCP 443（及 80），等待 10–30 秒后刷新「概览」页查看证书到期日期。
-* **查看完整日志**：执行 `sudo navie logs`，或按服务分别查看 `journalctl -u navie -u navie-core -u navie-renew -n 100 --no-pager`。
+* **查看完整日志**：执行 `sudo navie logs`，或按服务分别查看 `journalctl -u navie -u navie-core -u navie-sync -u navie-renew -n 100 --no-pager`。
 
 ## Clash 远程订阅
 

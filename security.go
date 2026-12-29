@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"golang.org/x/crypto/bcrypt"
 	"io"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -267,7 +268,7 @@ func setupTOTP(sid, adminUser, host string) (map[string]any, error) {
 	return map[string]any{"secret": secret, "uri": uri, "qr": qr}, nil
 }
 
-func enableTOTP(sid, code string) error {
+func enableTOTP(w http.ResponseWriter, r *http.Request, sid, code string) error {
 	if sid == "" {
 		return errors.New("会话无效，请重新登录")
 	}
@@ -308,6 +309,19 @@ func enableTOTP(sid, code string) error {
 		return errTOTPAlreadyEnabled
 	}
 
+	var liveVer string
+	if err := tx.QueryRow("SELECT v FROM kv WHERE k='admin_ver'").Scan(&liveVer); err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	auth.Lock()
+	rec, sessionAlive := sessions[sid]
+	sessionValid := sessionAlive && time.Now().Before(rec.expires) && rec.ver == liveVer
+	auth.Unlock()
+	if !sessionValid {
+		clearPendingTOTPs(sid)
+		return errCredentialConflict
+	}
+
 	// Re-check pending entry under credMu so a single session cannot double-consume it concurrently.
 	pendingMu.Lock()
 	curEntry, stillPending := pendingTOTPs[sid]
@@ -324,9 +338,21 @@ func enableTOTP(sid, code string) error {
 	if _, err := tx.Exec("INSERT OR REPLACE INTO kv VALUES('totp',?)", string(encoded)); err != nil {
 		return err
 	}
+	nextVer := token()[:16]
+	if _, err := tx.Exec("INSERT OR REPLACE INTO kv VALUES('admin_ver',?)", nextVer); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	cachedCredVer = nextVer
+
+	// Rotate the activating browser's session and immediately revoke all other pre-2FA sessions.
+	auth.Lock()
+	clear(sessions)
+	issueSession(w, r, nextVer)
+	auth.Unlock()
+
 	// Consume all pending setup states once first-time binding succeeds.
 	clearPendingTOTPs("")
 	return nil

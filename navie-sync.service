@@ -1,0 +1,20 @@
+[Unit]
+Description=navie pre-start config sync
+After=network.target
+ConditionPathExists=/var/lib/navie/core/Caddyfile
+ConditionPathExists=/var/lib/navie/core/caddy
+[Service]
+Type=oneshot
+RemainAfterExit=no
+User=navie
+Group=navie
+Environment=NAVIE_HOME=/var/lib/navie
+Environment=HOME=/var/lib/navie
+Environment=PATH=/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=-/etc/navie/panel.env
+WorkingDirectory=/var/lib/navie
+ExecStart=/usr/local/lib/navie/panel sync-core
+UMask=0027
+PrivateTmp=yes
+ProtectHome=yes
+TimeoutStartSec=45

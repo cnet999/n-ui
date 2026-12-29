@@ -1,6 +1,6 @@
 import { chromium } from 'playwright-core'
 import { spawn, execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import assert from 'node:assert/strict'
@@ -16,6 +16,27 @@ const nextPwd = ' ' + randomBytes(12).toString('hex') + ' '
 const env = { ...process.env, NAVIE_HOME: dir, NAVIE_ADDR: '127.0.0.1:17891' }
 execFileSync(bin, ['reset', '-u', initUser], { env, input: pwd + '\n' })
 assert.equal(execFileSync(bin, ['user'], { env }).toString().trim(), initUser)
+// Verify CLI semver comparison used by `navie update` across all 4 required pairs.
+assert.equal(execFileSync(bin, ['compare-version', 'v1.6.0', 'v1.5.0']).toString().trim(), 'newer')
+assert.equal(execFileSync(bin, ['compare-version', 'v1.6.0', 'v1.6.0']).toString().trim(), 'same')
+assert.equal(execFileSync(bin, ['compare-version', 'v1.6.0', 'v1.7.0']).toString().trim(), 'upgrade')
+assert.equal(execFileSync(bin, ['compare-version', 'v1.9.0', 'v1.10.0']).toString().trim(), 'upgrade')
+// Verify `panel sync-core` fails closed when Caddyfile exists without panel.db (and never creates an empty DB).
+const orphanDir = mkdtempSync(resolve(tmpdir(), 'navie-sync-orphan-'))
+try {
+  mkdirSync(resolve(orphanDir, 'core'), { recursive: true })
+  writeFileSync(resolve(orphanDir, 'core', 'Caddyfile'), ':443 {}')
+  let syncFailed = false
+  try {
+    execFileSync(bin, ['sync-core'], { env: { ...process.env, NAVIE_HOME: orphanDir }, stdio: 'pipe' })
+  } catch {
+    syncFailed = true
+  }
+  assert.equal(syncFailed, true, 'sync-core must fail closed when panel.db is missing')
+  assert.equal(existsSync(resolve(orphanDir, 'panel.db')), false, 'sync-core must not create an empty panel.db')
+} finally {
+  rmSync(orphanDir, { recursive: true, force: true })
+}
 const proc = spawn(bin, [], { env, windowsHide: true })
 let browser
 try {
@@ -55,7 +76,7 @@ try {
   await page.getByLabel('管理员密码').fill(pwd)
   await click('登录')
   await page.locator('.hero').waitFor()
-  await page.locator('.line', { hasText: '面板版本' }).getByText('1.6.0').waitFor()
+  await page.locator('.line', { hasText: '面板版本' }).getByText('1.7.0').waitFor()
   await page.locator('.line', { hasText: '管理员账号' }).getByText(initUser).waitFor()
   await page.locator('.line', { hasText: 'UDP 端口 (QUIC)' }).waitFor()
 

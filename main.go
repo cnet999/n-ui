@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -357,9 +358,81 @@ func openDB() error {
 	return loadPanelPath()
 }
 
+func parseSemver(raw string) ([3]int, error) {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimPrefix(s, "v")
+	parts := strings.Split(s, ".")
+	if len(parts) != 3 {
+		return [3]int{}, fmt.Errorf("无效版本号：%q", raw)
+	}
+	var out [3]int
+	for i, p := range parts {
+		if p == "" {
+			return [3]int{}, fmt.Errorf("无效版本号：%q", raw)
+		}
+		for j := 0; j < len(p); j++ {
+			if p[j] < '0' || p[j] > '9' {
+				return [3]int{}, fmt.Errorf("无效版本号：%q", raw)
+			}
+		}
+		n, err := strconv.Atoi(p)
+		if err != nil {
+			return [3]int{}, fmt.Errorf("无效版本号：%q", raw)
+		}
+		out[i] = n
+	}
+	return out, nil
+}
+
+// compareSemver compares local vs remote by (major, minor, patch) integers.
+// Returns -1 when remote > local (upgrade), 0 when equal (same), +1 when local > remote (newer).
+func compareSemver(localVer, remoteVer string) (int, error) {
+	l, err := parseSemver(localVer)
+	if err != nil {
+		return 0, err
+	}
+	r, err := parseSemver(remoteVer)
+	if err != nil {
+		return 0, err
+	}
+	for i := 0; i < 3; i++ {
+		if l[i] < r[i] {
+			return -1, nil
+		}
+		if l[i] > r[i] {
+			return 1, nil
+		}
+	}
+	return 0, nil
+}
+
+func updateDecision(localVer, remoteVer string) (string, error) {
+	cmp, err := compareSemver(localVer, remoteVer)
+	if err != nil {
+		return "", err
+	}
+	switch {
+	case cmp < 0:
+		return "upgrade", nil
+	case cmp == 0:
+		return "same", nil
+	default:
+		return "newer", nil
+	}
+}
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "version" {
 		fmt.Println(strings.TrimSpace(panelVersion))
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "compare-version" {
+		if len(os.Args) != 4 {
+			log.Fatal("用法: panel compare-version <本地版本> <远端版本>")
+		}
+		decision, err := updateDecision(os.Args[2], os.Args[3])
+		must(err)
+		fmt.Println(decision)
 		return
 	}
 	// The setup command runs as the panel user, before opening any database.
@@ -377,6 +450,18 @@ func main() {
 	}
 	must(os.MkdirAll(dir, 0700))
 	must(os.Chdir(dir))
+	if len(os.Args) > 1 && os.Args[1] == "sync-core" {
+		if !exists(conf) {
+			return
+		}
+		if !exists("panel.db") {
+			log.Fatal("未找到面板数据库 panel.db，已阻止启动核心")
+		}
+		must(openDB())
+		defer db.Close()
+		must(syncCoreBeforeStart(true))
+		return
+	}
 	must(openDB())
 	defer db.Close()
 	if len(os.Args) > 1 {
@@ -1162,11 +1247,11 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in); err != nil {
 			return nil, errors.New("参数格式无效")
 		}
-		if err := enableTOTP(sid, in.Code); err != nil {
+		if err := enableTOTP(w, r, sid, in.Code); err != nil {
 			recordAudit(ip, "totp", false, "启用两步验证失败")
 			return nil, err
 		}
-		recordAudit(ip, "totp", true, "已启用两步验证")
+		recordAudit(ip, "totp", true, "已启用两步验证并注销其他旧会话")
 		return "ok", nil
 	case "totp/disable":
 		var in struct{ Password, Code string }
@@ -1313,10 +1398,19 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 		if !exists("core/caddy") || !exists(conf) {
 			return nil, errors.New("请先安装核心并应用配置")
 		}
+		if err := syncCoreBeforeStart(false); err != nil {
+			return nil, err
+		}
 		return "ok", service("start")
 	case "stop":
 		return "ok", service("stop")
 	case "restart":
+		if !exists("core/caddy") || !exists(conf) {
+			return nil, errors.New("请先安装核心并应用配置")
+		}
+		if err := syncCoreBeforeStart(false); err != nil {
+			return nil, err
+		}
 		return "ok", service("restart")
 	}
 	return nil, errors.New("未知操作")

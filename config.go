@@ -505,9 +505,17 @@ func applyWithPath(c Config, nextPath *string) (string, error) {
 	op := "start"
 	if live {
 		op = "reload"
+	} else {
+		if e := atomic(applyStagedFile, []byte(digest(next)+"\n"), 0600); e != nil {
+			return "", e
+		}
+		defer os.Remove(applyStagedFile)
 	}
 	var warn string
 	e := service(op)
+	if !live {
+		_ = os.Remove(applyStagedFile)
+	}
 	if e == nil {
 		e = health(c)
 		if e != nil && c.Cert == "auto" && running() && tcpReachable(c.Port) && isTLSPendingErr(e) {
@@ -547,6 +555,11 @@ func applyWithPath(c Config, nextPath *string) (string, error) {
 	return "", fmt.Errorf("%v；已恢复原配置", e)
 }
 
+const (
+	syncLockFile    = "core/.sync.lock"
+	applyStagedFile = "core/.applying"
+)
+
 func activeBasicAuth(c Config) []string {
 	var out []string
 	for _, a := range c.Accounts {
@@ -569,49 +582,148 @@ func extractBasicAuth(caddyfile []byte) []string {
 	return out
 }
 
+func withSyncLock(fn func() error) error {
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		f, err := os.OpenFile(syncLockFile, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err == nil {
+			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+			_ = f.Close()
+			defer os.Remove(syncLockFile)
+			return fn()
+		}
+		if !os.IsExist(err) {
+			return err
+		}
+		if info, statErr := os.Stat(syncLockFile); statErr == nil && time.Since(info.ModTime()) > 2*time.Minute {
+			_ = os.Remove(syncLockFile)
+			continue
+		}
+		if time.Now().After(deadline) {
+			return errors.New("等待核心配置同步锁超时")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func isApplyStaged(caddyfile []byte) bool {
+	info, err := os.Stat(applyStagedFile)
+	if err != nil {
+		return false
+	}
+	if time.Since(info.ModTime()) > 2*time.Minute {
+		_ = os.Remove(applyStagedFile)
+		return false
+	}
+	raw, err := os.ReadFile(applyStagedFile)
+	if err != nil {
+		return false
+	}
+	if strings.TrimSpace(string(raw)) != digest(caddyfile) {
+		_ = os.Remove(applyStagedFile)
+		return false
+	}
+	return true
+}
+
+// syncCoreCaddyfile ensures core/Caddyfile matches the currently active accounts in panel.db.
+// It fails closed on missing/corrupt config, invalid site paths, failed start-check, or write errors.
+func syncCoreCaddyfile(allowApplyStaged bool) (changed bool, prev []byte, err error) {
+	if !exists(conf) {
+		return false, nil, nil
+	}
+	err = withSyncLock(func() error {
+		if !exists(conf) {
+			return nil
+		}
+		data, readErr := os.ReadFile(conf)
+		if readErr != nil {
+			return readErr
+		}
+		if allowApplyStaged && isApplyStaged(data) {
+			return nil
+		}
+		rawCfg, getErr := get("config")
+		if getErr != nil {
+			return getErr
+		}
+		if strings.TrimSpace(rawCfg) == "" {
+			return errors.New("数据库中缺少已保存的代理配置，已阻止更新核心配置")
+		}
+		c, cfgErr := current()
+		if cfgErr != nil {
+			return cfgErr
+		}
+		// Only rewrite when the set of active basic_auth credentials actually changed.
+		// This prevents version-upgrade Caddyfile formatting differences from triggering
+		// unrequested rewrites/reloads when no account has expired.
+		if slices.Equal(extractBasicAuth(data), activeBasicAuth(c)) {
+			return nil
+		}
+		c.Domain = strings.ToLower(strings.TrimSpace(c.Domain))
+		if !domain(c.Domain) || c.Port < 1 || c.Port > 65535 || c.Port == 80 {
+			return errors.New("配置中的域名或端口无效，已阻止更新核心配置")
+		}
+		site := c.Bundle
+		switch c.Mode {
+		case "template":
+			re := regexp.MustCompile("/public/([a-f0-9]{48})")
+			if m := re.FindSubmatch(data); m != nil && (exists("public/"+string(m[1])+"/index.html") || !exists("public")) {
+				site = string(m[1])
+			} else {
+				var pubErr error
+				site, pubErr = publish(c)
+				if pubErr != nil {
+					return fmt.Errorf("重建模板站点失败：%w", pubErr)
+				}
+			}
+		case "zip":
+			if !match("[a-f0-9]{48}", site) || !exists("public/"+site+"/index.html") {
+				return errors.New("静态站点目录无效，已阻止更新核心配置")
+			}
+		case "reverse":
+			if upErr := validateUpstream(c.Upstream, c.Domain, c.Port); upErr != nil {
+				return upErr
+			}
+		default:
+			return errors.New("网站模式无效，已阻止更新核心配置")
+		}
+		fresh := render(c, site)
+		if bytes.Equal(fresh, data) {
+			return nil
+		}
+		if writeErr := atomic("core/candidate", fresh, 0640); writeErr != nil {
+			return writeErr
+		}
+		if checkErr := service("start-check"); checkErr != nil {
+			return checkErr
+		}
+		if writeErr := atomic(conf, fresh, 0640); writeErr != nil {
+			return writeErr
+		}
+		changed = true
+		prev = data
+		return nil
+	})
+	return changed, prev, err
+}
+
+func syncCoreBeforeStart(allowApplyStaged bool) error {
+	_, _, err := syncCoreCaddyfile(allowApplyStaged)
+	return err
+}
+
 func expire() error {
 	if !exists(conf) || !running() {
 		return nil
 	}
-	c, err := current()
-	if err != nil {
+	changed, prev, err := syncCoreCaddyfile(false)
+	if err != nil || !changed {
 		return err
 	}
-	data, e := os.ReadFile(conf)
-	if e != nil {
-		return e
-	}
-	// Only reload when the set of active basic_auth credentials actually changed.
-	// This prevents version-upgrade Caddyfile formatting differences from triggering
-	// unrequested reloads when no account has expired.
-	if slices.Equal(extractBasicAuth(data), activeBasicAuth(c)) {
-		return nil
-	}
-	site := c.Bundle
-	if c.Mode == "template" {
-		re := regexp.MustCompile("/public/([a-f0-9]{48})")
-		m := re.FindSubmatch(data)
-		if m == nil {
-			return errors.New("站点目录无效")
-		}
-		site = string(m[1])
-	}
-	fresh := render(c, site)
-	if bytes.Equal(fresh, data) {
-		return nil
-	}
-	if e = atomic("core/candidate", fresh, 0640); e != nil {
-		return e
-	}
-	if e = service("start-check"); e != nil {
-		return e
-	}
-	if e = atomic(conf, fresh, 0640); e != nil {
-		return e
-	}
-	if e = service("reload"); e != nil {
-		_ = atomic(conf, data, 0640)
-		return e
+	if err := service("reload"); err != nil {
+		_ = atomic(conf, prev, 0640)
+		return err
 	}
 	return nil
 }

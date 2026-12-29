@@ -409,8 +409,16 @@ func TestTOTPRFC6238AndLoginFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ew := call("totp/enable", `{"Code":"`+curCode+`"}`, cookie); ew.Code != 200 {
-		t.Fatalf("totp/enable failed: %d %s", ew.Code, ew.Body.String())
+	ew := call("totp/enable", `{"Code":"`+curCode+`"}`, cookie)
+	if ew.Code != 200 || len(ew.Result().Cookies()) != 1 {
+		t.Fatalf("totp/enable failed or did not rotate session: %d cookies=%d %s", ew.Code, len(ew.Result().Cookies()), ew.Body.String())
+	}
+	rotatedCookie := ew.Result().Cookies()[0]
+	if oldCheck := call("state", "", cookie); oldCheck.Code != 401 {
+		t.Fatalf("pre-2FA cookie must be revoked after totp/enable, got %d", oldCheck.Code)
+	}
+	if newCheck := call("state", "", rotatedCookie); newCheck.Code != 200 {
+		t.Fatalf("rotated cookie after totp/enable must remain valid, got %d %s", newCheck.Code, newCheck.Body.String())
 	}
 	n1 := call("login", `{"Username":"admin","Password":"admin-password-123"}`, nil)
 	if n1.Code != 200 || !strings.Contains(n1.Body.String(), `"needTotp":true`) || len(n1.Result().Cookies()) != 0 {
@@ -773,6 +781,7 @@ func TestTOTPRebindProtectionAndSessionIsolation(t *testing.T) {
 
 	cA := loginCookie("192.0.2.80")
 	cB := loginCookie("192.0.2.81")
+	cIdle := loginCookie("192.0.2.83")
 
 	// 1) Two sessions starting setup concurrently get isolated pending secrets.
 	wSetupA := call("totp/setup", "{}", "192.0.2.80", cA)
@@ -813,7 +822,7 @@ func TestTOTPRebindProtectionAndSessionIsolation(t *testing.T) {
 	_ = json.Unmarshal(wSetupB2.Body.Bytes(), &sB)
 	codeB, _ = totpCodeAt(sB.Secret, time.Now().Unix()/30)
 
-	// 2) Parallel first-time binding race: exactly ONE succeeds (200) and ONE conflicts (409).
+	// 2) Parallel first-time binding race: exactly ONE succeeds (200 + rotated cookie) and ONE conflicts (409 + no cookie).
 	var wg sync.WaitGroup
 	wg.Add(2)
 	release := make(chan struct{})
@@ -822,13 +831,15 @@ func TestTOTPRebindProtectionAndSessionIsolation(t *testing.T) {
 		<-release
 	}
 	type res struct {
-		name   string
-		secret string
-		rec    *httptest.ResponseRecorder
+		name      string
+		ip        string
+		oldCookie *http.Cookie
+		secret    string
+		rec       *httptest.ResponseRecorder
 	}
 	ch := make(chan res, 2)
-	go func() { ch <- res{"A", sA.Secret, call("totp/enable", `{"Code":"`+codeA+`"}`, "192.0.2.80", cA)} }()
-	go func() { ch <- res{"B", sB.Secret, call("totp/enable", `{"Code":"`+codeB+`"}`, "192.0.2.81", cB)} }()
+	go func() { ch <- res{"A", "192.0.2.80", cA, sA.Secret, call("totp/enable", `{"Code":"`+codeA+`"}`, "192.0.2.80", cA)} }()
+	go func() { ch <- res{"B", "192.0.2.81", cB, sB.Secret, call("totp/enable", `{"Code":"`+codeB+`"}`, "192.0.2.81", cB)} }()
 	wg.Wait()
 	close(release)
 	r1, r2 := <-ch, <-ch
@@ -844,44 +855,305 @@ func TestTOTPRebindProtectionAndSessionIsolation(t *testing.T) {
 		t.Fatalf("expected exactly one 200 and one 409 for parallel TOTP bind, got %s=%d(%s) %s=%d(%s)",
 			r1.name, r1.rec.Code, r1.rec.Body.String(), r2.name, r2.rec.Code, r2.rec.Body.String())
 	}
-	_ = loser
-
-	// 3) Once enabled, regular setup & enable from ANY existing session MUST be rejected (409),
-	// and the winning authenticator secret MUST remain intact and usable.
-	if w := call("totp/setup", "{}", "192.0.2.80", cA); w.Code != 409 {
-		t.Fatalf("re-running totp/setup while enabled must return 409, got %d %s", w.Code, w.Body.String())
+	if len(winner.rec.Result().Cookies()) != 1 {
+		t.Fatalf("winning totp/enable must issue a rotated session cookie, got %d", len(winner.rec.Result().Cookies()))
 	}
-	if w := call("totp/setup", "{}", "192.0.2.81", cB); w.Code != 409 {
-		t.Fatalf("re-running totp/setup from sibling session must return 409, got %d %s", w.Code, w.Body.String())
+	if len(loser.rec.Result().Cookies()) != 0 {
+		t.Fatalf("losing totp/enable must not issue any cookie, got %d", len(loser.rec.Result().Cookies()))
+	}
+	winCookie := winner.rec.Result().Cookies()[0]
+	if winCookie.Value == winner.oldCookie.Value {
+		t.Fatal("winning session cookie was not rotated")
+	}
+
+	// 3) First-time 2FA activation MUST immediately revoke ALL pre-2FA sessions (winner's old cookie, loser, and idle browser).
+	if w := call("state", "", winner.ip, winner.oldCookie); w.Code != 401 {
+		t.Fatalf("winner's pre-2FA cookie must be revoked (401), got %d", w.Code)
+	}
+	if w := call("state", "", loser.ip, loser.oldCookie); w.Code != 401 {
+		t.Fatalf("loser's pre-2FA session must be revoked (401), got %d", w.Code)
+	}
+	if w := call("totp/setup", "{}", loser.ip, loser.oldCookie); w.Code != 401 {
+		t.Fatalf("loser's pre-2FA session must get 401 on totp/setup, got %d", w.Code)
+	}
+	if w := call("state", "", "192.0.2.83", cIdle); w.Code != 401 {
+		t.Fatalf("other pre-2FA browser session must be revoked (401), got %d", w.Code)
+	}
+	// Revoked browser attempting password-only login cannot regain admin access.
+	if w := call("login", `{"Username":"admin","Password":"totp-guard-password-1"}`, loser.ip, nil); w.Code != 200 || !strings.Contains(w.Body.String(), `"needTotp":true`) || len(w.Result().Cookies()) != 0 {
+		t.Fatalf("password-only relogin must require 2FA without issuing cookies: %d %s", w.Code, w.Body.String())
+	}
+
+	// 4) Winner's rotated session remains valid for management, while rebinding 2FA from ANY valid session MUST return 409.
+	if w := call("state", "", winner.ip, winCookie); w.Code != 200 {
+		t.Fatalf("winner's rotated session must remain valid, got %d %s", w.Code, w.Body.String())
+	}
+	if w := call("totp/setup", "{}", winner.ip, winCookie); w.Code != 409 {
+		t.Fatalf("re-running totp/setup while enabled must return 409, got %d %s", w.Code, w.Body.String())
 	}
 	// Injecting a rogue pending entry still cannot overwrite enabled 2FA on totp/enable.
 	rogueSecret := generateTOTPSecret()
 	rogueCode, _ := totpCodeAt(rogueSecret, time.Now().Unix()/30)
 	pendingMu.Lock()
-	pendingTOTPs[cB.Value] = pendingTOTPEntry{secret: rogueSecret, expires: time.Now().Add(5 * time.Minute)}
+	pendingTOTPs[winCookie.Value] = pendingTOTPEntry{secret: rogueSecret, expires: time.Now().Add(5 * time.Minute)}
 	pendingMu.Unlock()
-	if w := call("totp/enable", `{"Code":"`+rogueCode+`"}`, "192.0.2.81", cB); w.Code != 409 {
+	if w := call("totp/enable", `{"Code":"`+rogueCode+`"}`, winner.ip, winCookie); w.Code != 409 {
 		t.Fatalf("re-enabling TOTP while already enabled must return 409, got %d %s", w.Code, w.Body.String())
 	}
 
-	// Verify active secret is unchanged and still authenticates fresh logins.
+	// Verify active secret is unchanged and still authenticates fresh 2FA logins (and fresh session also gets 409 on rebind).
 	st, err := loadTOTP()
 	if err != nil || !st.Enabled || st.Secret != winner.secret {
 		t.Fatalf("active TOTP mutated: got %+v want secret %q", st, winner.secret)
 	}
 	winCode, _ := totpCodeAt(winner.secret, time.Now().Unix()/30)
-	if w := call("login", `{"Username":"admin","Password":"totp-guard-password-1","Code":"`+winCode+`"}`, "192.0.2.82", nil); w.Code != 200 {
-		t.Fatalf("original authenticator should still work: %d %s", w.Code, w.Body.String())
+	wFresh := call("login", `{"Username":"admin","Password":"totp-guard-password-1","Code":"`+winCode+`"}`, "192.0.2.82", nil)
+	if wFresh.Code != 200 || len(wFresh.Result().Cookies()) != 1 {
+		t.Fatalf("original authenticator should still work: %d %s", wFresh.Code, wFresh.Body.String())
+	}
+	if w := call("totp/setup", "{}", "192.0.2.82", wFresh.Result().Cookies()[0]); w.Code != 409 {
+		t.Fatalf("fresh 2FA session must also get 409 on totp/setup, got %d %s", w.Code, w.Body.String())
 	}
 
 	// Disabling requires valid password + existing TOTP code; afterwards fresh binding works again.
-	if w := call("totp/disable", `{"Password":"wrong-password","Code":"`+winCode+`"}`, "192.0.2.80", cA); w.Code != 400 {
+	if w := call("totp/disable", `{"Password":"wrong-password","Code":"`+winCode+`"}`, winner.ip, winCookie); w.Code != 400 {
 		t.Fatalf("disable with wrong password should fail: %d", w.Code)
 	}
-	if w := call("totp/disable", `{"Password":"totp-guard-password-1","Code":"`+winCode+`"}`, "192.0.2.80", cA); w.Code != 200 {
+	if w := call("totp/disable", `{"Password":"totp-guard-password-1","Code":"`+winCode+`"}`, winner.ip, winCookie); w.Code != 200 {
 		t.Fatalf("valid disable failed: %d %s", w.Code, w.Body.String())
 	}
-	if w := call("totp/setup", "{}", "192.0.2.80", cA); w.Code != 200 {
+	if w := call("totp/setup", "{}", winner.ip, winCookie); w.Code != 200 {
 		t.Fatalf("setup after disable should succeed: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestSyncCoreBeforeStartAndFailClosed(t *testing.T) {
+	// Verify systemd unit files wire navie-sync.service before navie-core.service before chdir into temp dir.
+	coreUnit, err := os.ReadFile("navie-core.service")
+	if err != nil {
+		t.Fatalf("read navie-core.service: %v", err)
+	}
+	syncUnit, err := os.ReadFile("navie-sync.service")
+	if err != nil {
+		t.Fatalf("read navie-sync.service: %v", err)
+	}
+	if !strings.Contains(string(coreUnit), "Requires=navie-sync.service") ||
+		!strings.Contains(string(coreUnit), "After=network-online.target navie-sync.service") {
+		t.Fatalf("navie-core.service missing pre-start sync dependency:\n%s", string(coreUnit))
+	}
+	for _, want := range []string{"Type=oneshot", "RemainAfterExit=no", "User=navie", "ExecStart=/usr/local/lib/navie/panel sync-core"} {
+		if !strings.Contains(string(syncUnit), want) {
+			t.Fatalf("navie-sync.service missing %q:\n%s", want, string(syncUnit))
+		}
+	}
+
+	fixture(t)
+	local = true
+	origService, origRunning, origHealth, origFree, origUDP := service, running, health, portFree, udpPortFree
+	defer func() {
+		service, running, health, portFree, udpPortFree = origService, origRunning, origHealth, origFree, origUDP
+	}()
+	if err := resetAdminCLI("admin", []byte("sync-core-password-1")); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Mkdir("core", 0750)
+	_ = atomic("core/caddy", []byte("bin"), 0750)
+
+	// 1) Stopped core: one account expires during downtime while another active account + template site stay valid.
+	cfg, _ := current()
+	cfg.Domain = "sync.example.org"
+	cfg.Mode = "template"
+	cfg.Title = "Real Site"
+	cfg.Accounts = []Account{
+		{ID: "e1", Name: "expired_user", Password: "expired-password-123", Enabled: true},
+		{ID: "a1", Name: "active_user", Password: "active-password-1234", Enabled: true},
+	}
+	siteID, err := publish(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleCaddy := render(cfg, siteID)
+	if !strings.Contains(string(staleCaddy), "basic_auth expired_user") || !strings.Contains(string(staleCaddy), "basic_auth active_user") {
+		t.Fatalf("expected both accounts in initial Caddyfile: %s", string(staleCaddy))
+	}
+	_ = atomic(conf, staleCaddy, 0640)
+
+	// Mark expired_user as expired while core is stopped.
+	cfg.Accounts[0].Expires = time.Now().Add(-2 * time.Minute).Format(time.RFC3339)
+	raw, _ := json.Marshal(cfg)
+	set("config", string(raw))
+
+	var ops []string
+	running = func() bool { return false }
+	service = func(op string) error { ops = append(ops, op); return nil }
+
+	// Runtime expire() is a no-op while stopped.
+	if err := expire(); err != nil {
+		t.Fatal(err)
+	}
+	if len(ops) != 0 {
+		t.Fatalf("expire() should skip stopped core, got ops=%v", ops)
+	}
+
+	// Pre-start sync (simulating navie-sync.service / panel sync-core when navie.service is stopped) strips expired_user.
+	if err := syncCoreBeforeStart(true); err != nil {
+		t.Fatalf("syncCoreBeforeStart failed: %v", err)
+	}
+	if strings.Join(ops, ",") != "start-check" {
+		t.Fatalf("expected start-check during pre-start sync, got %v", ops)
+	}
+	synced, _ := os.ReadFile(conf)
+	if strings.Contains(string(synced), "expired_user") {
+		t.Fatalf("expired_user still present after pre-start sync: %s", string(synced))
+	}
+	if !strings.Contains(string(synced), "basic_auth active_user active-password-1234") ||
+		!strings.Contains(string(synced), "/var/lib/navie/public/"+siteID) ||
+		!strings.Contains(string(synced), "file_server") {
+		t.Fatalf("active account or real site lost after pre-start sync: %s", string(synced))
+	}
+
+	// Second call is an idempotent no-op.
+	ops = nil
+	if err := syncCoreBeforeStart(true); err != nil {
+		t.Fatalf("idempotent syncCoreBeforeStart failed: %v", err)
+	}
+	if len(ops) != 0 {
+		t.Fatalf("expected no-op on already-synced Caddyfile, got %v", ops)
+	}
+
+	// 2) Web panel /api/start and /api/restart MUST sync BEFORE invoking service("start") / service("restart").
+	h := routes()
+	post := func(op, body string, cookie *http.Cookie) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/"+op, strings.NewReader(body))
+		req.Header.Set("X-Navie", "1")
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+	lw := post("login", `{"Username":"admin","Password":"sync-core-password-1"}`, nil)
+	if lw.Code != 200 {
+		t.Fatalf("login failed: %d", lw.Code)
+	}
+	cookie := lw.Result().Cookies()[0]
+
+	// Expire active_user too while Caddyfile still contains it.
+	cfg.Accounts[1].Expires = time.Now().Add(-time.Minute).Format(time.RFC3339)
+	raw, _ = json.Marshal(cfg)
+	set("config", string(raw))
+
+	ops = nil
+	var caddyAtStart string
+	service = func(op string) error {
+		ops = append(ops, op)
+		if op == "start" || op == "restart" {
+			b, _ := os.ReadFile(conf)
+			caddyAtStart = string(b)
+		}
+		return nil
+	}
+	if w := post("start", "", cookie); w.Code != 200 {
+		t.Fatalf("/api/start failed: %d %s", w.Code, w.Body.String())
+	}
+	if strings.Join(ops, ",") != "start-check,start" {
+		t.Fatalf("expected start-check before start, got %v", ops)
+	}
+	if strings.Contains(caddyAtStart, "basic_auth ") || !strings.Contains(caddyAtStart, "/var/lib/navie/public/"+siteID) {
+		t.Fatalf("Caddyfile at listen time still had expired credentials or lost site:\n%s", caddyAtStart)
+	}
+
+	// Put stale Caddyfile with an expired user back and verify /api/restart also syncs before restart.
+	_ = atomic(conf, staleCaddy, 0640)
+	ops = nil
+	caddyAtStart = ""
+	if w := post("restart", "", cookie); w.Code != 200 {
+		t.Fatalf("/api/restart failed: %d %s", w.Code, w.Body.String())
+	}
+	if strings.Join(ops, ",") != "start-check,restart" {
+		t.Fatalf("expected start-check before restart, got %v", ops)
+	}
+	if strings.Contains(caddyAtStart, "basic_auth ") {
+		t.Fatalf("Caddyfile at restart time still had expired credentials:\n%s", caddyAtStart)
+	}
+
+	// 3) Fail-closed checks: if start-check fails, or DB config is corrupt/empty, core MUST NOT start.
+	_ = atomic(conf, staleCaddy, 0640)
+	ops = nil
+	service = func(op string) error {
+		ops = append(ops, op)
+		if op == "start-check" {
+			return errors.New("syntax check failed")
+		}
+		return nil
+	}
+	if w := post("start", "", cookie); w.Code != 400 {
+		t.Fatalf("expected 400 when start-check fails, got %d %s", w.Code, w.Body.String())
+	}
+	if strings.Join(ops, ",") != "start-check" {
+		t.Fatalf("core start MUST NOT run when start-check fails, got %v", ops)
+	}
+
+	// Missing/corrupt DB config fails closed.
+	service = func(op string) error { ops = append(ops, op); return nil }
+	set("config", "")
+	ops = nil
+	if w := post("start", "", cookie); w.Code != 400 {
+		t.Fatalf("expected fail-closed 400 on missing DB config, got %d %s", w.Code, w.Body.String())
+	}
+	if len(ops) != 0 {
+		t.Fatalf("core start MUST NOT run when DB config is missing, got %v", ops)
+	}
+	set("config", "{broken-json")
+	if err := syncCoreBeforeStart(true); err == nil {
+		t.Fatal("expected fail-closed error on corrupt DB config")
+	}
+
+	// Missing ZIP bundle fails closed.
+	badZipCfg := Config{
+		Domain:   "zip.example.org",
+		Port:     443,
+		Cert:     "auto",
+		Mode:     "zip",
+		Bundle:   strings.Repeat("b", 48),
+		Accounts: []Account{{ID: "z1", Name: "z", Password: "zip-password-1234", Enabled: true, Expires: time.Now().Add(-time.Minute).Format(time.RFC3339)}},
+	}
+	rawZip, _ := json.Marshal(badZipCfg)
+	set("config", string(rawZip))
+	if err := syncCoreBeforeStart(true); err == nil {
+		t.Fatal("expected fail-closed error on missing zip bundle")
+	}
+
+	// 4) apply() from stopped core coordinates with navie-sync.service via core/.applying so pre-commit DB does not overwrite new Caddyfile.
+	raw, _ = json.Marshal(cfg)
+	set("config", string(raw))
+	portFree = func(int) bool { return true }
+	udpPortFree = func(int) bool { return true }
+	health = func(Config) error { return nil }
+	running = func() bool { return false }
+
+	nextCfg := cfg
+	nextCfg.Accounts = []Account{{ID: "n1", Name: "brand_new", Password: "brand-new-password-1", Enabled: true}}
+	var caddyDuringApplyStart string
+	service = func(op string) error {
+		if op == "start" {
+			// Simulate systemd executing navie-sync.service (panel sync-core) before caddy starts!
+			if syncErr := syncCoreBeforeStart(true); syncErr != nil {
+				return syncErr
+			}
+			b, _ := os.ReadFile(conf)
+			caddyDuringApplyStart = string(b)
+		}
+		return nil
+	}
+	if _, err := apply(nextCfg); err != nil {
+		t.Fatalf("apply from stopped core failed: %v", err)
+	}
+	if !strings.Contains(caddyDuringApplyStart, "basic_auth brand_new brand-new-password-1") {
+		t.Fatalf("navie-sync.service clobbered apply() staged Caddyfile:\n%s", caddyDuringApplyStart)
+	}
+	if exists(applyStagedFile) {
+		t.Fatal("core/.applying marker was not cleaned up after apply()")
 	}
 }
