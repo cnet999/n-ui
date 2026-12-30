@@ -838,8 +838,12 @@ func TestTOTPRebindProtectionAndSessionIsolation(t *testing.T) {
 		rec       *httptest.ResponseRecorder
 	}
 	ch := make(chan res, 2)
-	go func() { ch <- res{"A", "192.0.2.80", cA, sA.Secret, call("totp/enable", `{"Code":"`+codeA+`"}`, "192.0.2.80", cA)} }()
-	go func() { ch <- res{"B", "192.0.2.81", cB, sB.Secret, call("totp/enable", `{"Code":"`+codeB+`"}`, "192.0.2.81", cB)} }()
+	go func() {
+		ch <- res{"A", "192.0.2.80", cA, sA.Secret, call("totp/enable", `{"Code":"`+codeA+`"}`, "192.0.2.80", cA)}
+	}()
+	go func() {
+		ch <- res{"B", "192.0.2.81", cB, sB.Secret, call("totp/enable", `{"Code":"`+codeB+`"}`, "192.0.2.81", cB)}
+	}()
 	wg.Wait()
 	close(release)
 	r1, r2 := <-ch, <-ch
@@ -1048,7 +1052,7 @@ func TestSyncCoreBeforeStartAndFailClosed(t *testing.T) {
 	var caddyAtStart string
 	service = func(op string) error {
 		ops = append(ops, op)
-		if op == "start" || op == "restart" {
+		if op == "reload-or-restart" || op == "restart" {
 			b, _ := os.ReadFile(conf)
 			caddyAtStart = string(b)
 		}
@@ -1057,7 +1061,7 @@ func TestSyncCoreBeforeStartAndFailClosed(t *testing.T) {
 	if w := post("start", "", cookie); w.Code != 200 {
 		t.Fatalf("/api/start failed: %d %s", w.Code, w.Body.String())
 	}
-	if strings.Join(ops, ",") != "start-check,start" {
+	if strings.Join(ops, ",") != "start-check,reload-or-restart" {
 		t.Fatalf("expected start-check before start, got %v", ops)
 	}
 	if strings.Contains(caddyAtStart, "basic_auth ") || !strings.Contains(caddyAtStart, "/var/lib/navie/public/"+siteID) {
@@ -1125,7 +1129,7 @@ func TestSyncCoreBeforeStartAndFailClosed(t *testing.T) {
 		t.Fatal("expected fail-closed error on missing zip bundle")
 	}
 
-	// 4) apply() from stopped core coordinates with navie-sync.service via core/.applying so pre-commit DB does not overwrite new Caddyfile.
+	// 4) apply() from stopped core coordinates with navie-sync.service via the active apply lease so pre-commit DB does not overwrite new Caddyfile.
 	raw, _ = json.Marshal(cfg)
 	set("config", string(raw))
 	portFree = func(int) bool { return true }
@@ -1153,7 +1157,7 @@ func TestSyncCoreBeforeStartAndFailClosed(t *testing.T) {
 	if !strings.Contains(caddyDuringApplyStart, "basic_auth brand_new brand-new-password-1") {
 		t.Fatalf("navie-sync.service clobbered apply() staged Caddyfile:\n%s", caddyDuringApplyStart)
 	}
-	if exists(applyStagedFile) {
-		t.Fatal("core/.applying marker was not cleaned up after apply()")
+	if journal, err := readApplyJournal(); err != nil || journal != nil {
+		t.Fatal("expected atomic commit to clear the apply journal", err)
 	}
 }

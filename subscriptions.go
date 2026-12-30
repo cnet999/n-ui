@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
@@ -104,9 +105,33 @@ type singboxDocument struct {
 }
 
 func subscriptionPath(id string, rotate bool) (string, error) {
-	cfg, err := current()
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
 	if err != nil {
 		return "", err
+	}
+	defer conn.Close()
+	// Use BEGIN IMMEDIATE so cross-process concurrent writers wait on PRAGMA busy_timeout
+	// instead of hitting SQLITE_BUSY immediately on a deferred read-to-write upgrade.
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return "", err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		}
+	}()
+	var cfg Config
+	var raw string
+	err = conn.QueryRowContext(ctx, "SELECT v FROM kv WHERE k='config'").Scan(&raw)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	if raw != "" {
+		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+			return "", err
+		}
 	}
 	var found bool
 	for _, a := range cfg.Accounts {
@@ -119,7 +144,7 @@ func subscriptionPath(id string, rotate bool) (string, error) {
 		return "", errors.New("请先保存并启用该账号")
 	}
 	var key string
-	err = db.QueryRow("SELECT token FROM subscriptions WHERE account_id=?", id).Scan(&key)
+	err = conn.QueryRowContext(ctx, "SELECT token FROM subscriptions WHERE account_id=?", id).Scan(&key)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return "", err
 	}
@@ -129,11 +154,22 @@ func subscriptionPath(id string, rotate bool) (string, error) {
 			return "", err
 		}
 		key = hex.EncodeToString(secret[:])
-		_, err = db.Exec("INSERT INTO subscriptions(account_id,token) VALUES(?,?) ON CONFLICT(account_id) DO UPDATE SET token=excluded.token", id, key)
+		statement := "INSERT INTO subscriptions(account_id,token) VALUES(?,?) ON CONFLICT(account_id) DO NOTHING"
+		if rotate {
+			statement = "INSERT INTO subscriptions(account_id,token) VALUES(?,?) ON CONFLICT(account_id) DO UPDATE SET token=excluded.token"
+		}
+		_, err = conn.ExecContext(ctx, statement, id, key)
+		if err == nil && !rotate {
+			err = conn.QueryRowContext(ctx, "SELECT token FROM subscriptions WHERE account_id=?", id).Scan(&key)
+		}
 		if err != nil {
 			return "", err
 		}
 	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return "", err
+	}
+	committed = true
 	return subscriptionPrefix + key, nil
 }
 

@@ -469,6 +469,9 @@ func applyWithPath(c Config, nextPath *string) (string, error) {
 	if !exists("core/caddy") {
 		return "", errors.New("请先在核心管理中安装 Linux 核心")
 	}
+	if _, err := recoverApply(false); err != nil {
+		return "", err
+	}
 	old, err := current()
 	if err != nil {
 		return "", err
@@ -489,33 +492,48 @@ func applyWithPath(c Config, nextPath *string) (string, error) {
 		}
 	}
 	next := render(c, site)
-	prev, err := os.ReadFile(conf)
-	if err != nil && !os.IsNotExist(err) {
+	lease, err := tryFileLease("core/.apply-lock")
+	if err != nil {
 		return "", err
 	}
-	if e := atomic("core/candidate", next, 0640); e != nil {
-		return "", e
+	if lease == nil {
+		return "", errors.New("配置正在应用")
 	}
-	if e := service("start-check"); e != nil {
-		return "", e
-	}
-	if e := atomic(conf, next, 0640); e != nil {
-		return "", e
+	defer lease.Close()
+	var prev []byte
+	err = withSyncLock(func() error {
+		var err error
+		prev, err = os.ReadFile(conf)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if e := atomic("core/candidate", next, 0640); e != nil {
+			return e
+		}
+		if e := service("start-check"); e != nil {
+			return e
+		}
+		journal, err := json.Marshal(pendingApply{Previous: prev, NextHash: digest(next), WasRunning: live})
+		if err != nil {
+			return err
+		}
+		if err := set("pending_apply", string(journal)); err != nil {
+			return err
+		}
+		if err := atomic(conf, next, 0640); err != nil {
+			return errors.Join(err, clearApplyJournal())
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
 	}
 	op := "start"
 	if live {
 		op = "reload"
-	} else {
-		if e := atomic(applyStagedFile, []byte(digest(next)+"\n"), 0600); e != nil {
-			return "", e
-		}
-		defer os.Remove(applyStagedFile)
 	}
 	var warn string
 	e := service(op)
-	if !live {
-		_ = os.Remove(applyStagedFile)
-	}
 	if e == nil {
 		e = health(c)
 		if e != nil && c.Cert == "auto" && running() && tcpReachable(c.Port) && isTLSPendingErr(e) {
@@ -534,7 +552,9 @@ func applyWithPath(c Config, nextPath *string) (string, error) {
 	}
 	var re error
 	if prev != nil {
-		re = atomic(conf, prev, 0640)
+		re = withSyncLock(func() error {
+			return atomic(conf, prev, 0640)
+		})
 		if re == nil && live {
 			re = service("reload-or-restart")
 			if re == nil {
@@ -542,12 +562,20 @@ func applyWithPath(c Config, nextPath *string) (string, error) {
 			}
 		}
 	} else {
-		re = os.Remove(conf)
+		re = withSyncLock(func() error {
+			if rmErr := os.Remove(conf); rmErr != nil && !os.IsNotExist(rmErr) {
+				return rmErr
+			}
+			return nil
+		})
 	}
 	if !live {
 		if se := service("stop"); se != nil {
 			re = se
 		}
+	}
+	if re == nil {
+		re = clearApplyJournal()
 	}
 	if re != nil {
 		return "", fmt.Errorf("%v；恢复失败：%v", e, re)
@@ -555,10 +583,7 @@ func applyWithPath(c Config, nextPath *string) (string, error) {
 	return "", fmt.Errorf("%v；已恢复原配置", e)
 }
 
-const (
-	syncLockFile    = "core/.sync.lock"
-	applyStagedFile = "core/.applying"
-)
+const syncLockFile = "core/.sync-lease"
 
 func activeBasicAuth(c Config) []string {
 	var out []string
@@ -585,19 +610,13 @@ func extractBasicAuth(caddyfile []byte) []string {
 func withSyncLock(fn func() error) error {
 	deadline := time.Now().Add(15 * time.Second)
 	for {
-		f, err := os.OpenFile(syncLockFile, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if err == nil {
-			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
-			_ = f.Close()
-			defer os.Remove(syncLockFile)
-			return fn()
-		}
-		if !os.IsExist(err) {
+		f, err := tryFileLease(syncLockFile)
+		if err != nil {
 			return err
 		}
-		if info, statErr := os.Stat(syncLockFile); statErr == nil && time.Since(info.ModTime()) > 2*time.Minute {
-			_ = os.Remove(syncLockFile)
-			continue
+		if f != nil {
+			defer f.Close()
+			return fn()
 		}
 		if time.Now().After(deadline) {
 			return errors.New("等待核心配置同步锁超时")
@@ -606,29 +625,86 @@ func withSyncLock(fn func() error) error {
 	}
 }
 
-func isApplyStaged(caddyfile []byte) bool {
-	info, err := os.Stat(applyStagedFile)
-	if err != nil {
-		return false
+// syncCoreCaddyfileLocked updates core/Caddyfile to match active accounts in panel.db.
+// Caller MUST hold core/.sync-lease (withSyncLock).
+func syncCoreCaddyfileLocked(fullCheck, markReload bool) (changed bool, prev []byte, err error) {
+	if !exists(conf) {
+		return false, nil, nil
 	}
-	if time.Since(info.ModTime()) > 2*time.Minute {
-		_ = os.Remove(applyStagedFile)
-		return false
+	data, readErr := os.ReadFile(conf)
+	if readErr != nil {
+		return false, nil, readErr
 	}
-	raw, err := os.ReadFile(applyStagedFile)
-	if err != nil {
-		return false
+
+	rawCfg, getErr := get("config")
+	if getErr != nil {
+		return false, nil, getErr
 	}
-	if strings.TrimSpace(string(raw)) != digest(caddyfile) {
-		_ = os.Remove(applyStagedFile)
-		return false
+	if strings.TrimSpace(rawCfg) == "" {
+		return false, nil, errors.New("数据库中缺少已保存的代理配置，已阻止更新核心配置")
 	}
-	return true
+	c, cfgErr := current()
+	if cfgErr != nil {
+		return false, nil, cfgErr
+	}
+	// Only rewrite when the set of active basic_auth credentials actually changed.
+	// This prevents version-upgrade Caddyfile formatting differences from triggering
+	// unrequested rewrites/reloads when no account has expired.
+	if !fullCheck && slices.Equal(extractBasicAuth(data), activeBasicAuth(c)) {
+		return false, nil, nil
+	}
+	c.Domain = strings.ToLower(strings.TrimSpace(c.Domain))
+	if !domain(c.Domain) || c.Port < 1 || c.Port > 65535 || c.Port == 80 {
+		return false, nil, errors.New("配置中的域名或端口无效，已阻止更新核心配置")
+	}
+	site := c.Bundle
+	switch c.Mode {
+	case "template":
+		re := regexp.MustCompile("/public/([a-f0-9]{48})")
+		if m := re.FindSubmatch(data); m != nil && ((!fullCheck && (exists("public/"+string(m[1])+"/index.html") || !exists("public"))) || templateMatches(string(m[1]), c)) {
+			site = string(m[1])
+		} else {
+			var pubErr error
+			site, pubErr = publish(c)
+			if pubErr != nil {
+				return false, nil, fmt.Errorf("重建模板站点失败：%w", pubErr)
+			}
+		}
+	case "zip":
+		if !match("[a-f0-9]{48}", site) || !exists("public/"+site+"/index.html") {
+			return false, nil, errors.New("静态站点目录无效，已阻止更新核心配置")
+		}
+	case "reverse":
+		if upErr := validateUpstream(c.Upstream, c.Domain, c.Port); upErr != nil {
+			return false, nil, upErr
+		}
+	default:
+		return false, nil, errors.New("网站模式无效，已阻止更新核心配置")
+	}
+	fresh := render(c, site)
+	if bytes.Equal(fresh, data) {
+		return false, nil, nil
+	}
+	if writeErr := atomic("core/candidate", fresh, 0640); writeErr != nil {
+		return false, nil, writeErr
+	}
+	if checkErr := service("start-check"); checkErr != nil {
+		return false, nil, checkErr
+	}
+	if writeErr := atomic(conf, fresh, 0640); writeErr != nil {
+		return false, nil, writeErr
+	}
+	if markReload {
+		if markErr := set("reload_pending", "1"); markErr != nil {
+			return false, nil, errors.Join(markErr, atomic(conf, data, 0640))
+		}
+	}
+	return true, data, nil
 }
 
 // syncCoreCaddyfile ensures core/Caddyfile matches the currently active accounts in panel.db.
 // It fails closed on missing/corrupt config, invalid site paths, failed start-check, or write errors.
-func syncCoreCaddyfile(allowApplyStaged bool) (changed bool, prev []byte, err error) {
+func syncCoreCaddyfile(fullCheck, markReload bool) (changed bool, prev []byte, err error) {
 	if !exists(conf) {
 		return false, nil, nil
 	}
@@ -636,96 +712,97 @@ func syncCoreCaddyfile(allowApplyStaged bool) (changed bool, prev []byte, err er
 		if !exists(conf) {
 			return nil
 		}
-		data, readErr := os.ReadFile(conf)
-		if readErr != nil {
-			return readErr
-		}
-		if allowApplyStaged && isApplyStaged(data) {
-			return nil
-		}
-		rawCfg, getErr := get("config")
-		if getErr != nil {
-			return getErr
-		}
-		if strings.TrimSpace(rawCfg) == "" {
-			return errors.New("数据库中缺少已保存的代理配置，已阻止更新核心配置")
-		}
-		c, cfgErr := current()
-		if cfgErr != nil {
-			return cfgErr
-		}
-		// Only rewrite when the set of active basic_auth credentials actually changed.
-		// This prevents version-upgrade Caddyfile formatting differences from triggering
-		// unrequested rewrites/reloads when no account has expired.
-		if slices.Equal(extractBasicAuth(data), activeBasicAuth(c)) {
-			return nil
-		}
-		c.Domain = strings.ToLower(strings.TrimSpace(c.Domain))
-		if !domain(c.Domain) || c.Port < 1 || c.Port > 65535 || c.Port == 80 {
-			return errors.New("配置中的域名或端口无效，已阻止更新核心配置")
-		}
-		site := c.Bundle
-		switch c.Mode {
-		case "template":
-			re := regexp.MustCompile("/public/([a-f0-9]{48})")
-			if m := re.FindSubmatch(data); m != nil && (exists("public/"+string(m[1])+"/index.html") || !exists("public")) {
-				site = string(m[1])
-			} else {
-				var pubErr error
-				site, pubErr = publish(c)
-				if pubErr != nil {
-					return fmt.Errorf("重建模板站点失败：%w", pubErr)
-				}
+		if fullCheck {
+			staged, recErr := recoverApply(true)
+			if recErr != nil || staged {
+				return recErr
 			}
-		case "zip":
-			if !match("[a-f0-9]{48}", site) || !exists("public/"+site+"/index.html") {
-				return errors.New("静态站点目录无效，已阻止更新核心配置")
+		}
+		var syncErr error
+		changed, prev, syncErr = syncCoreCaddyfileLocked(fullCheck, markReload)
+		if syncErr != nil {
+			return syncErr
+		}
+		// Pre-start sync (navie-sync.service) runs right before caddy starts fresh from disk;
+		// clear any stale reload_pending when the core is not running so the next expire() tick
+		// does not trigger a spurious reload on a freshly launched core.
+		if fullCheck && !markReload && !running() {
+			if p, pErr := get("reload_pending"); pErr == nil && p != "" {
+				_ = set("reload_pending", "")
 			}
-		case "reverse":
-			if upErr := validateUpstream(c.Upstream, c.Domain, c.Port); upErr != nil {
-				return upErr
-			}
-		default:
-			return errors.New("网站模式无效，已阻止更新核心配置")
 		}
-		fresh := render(c, site)
-		if bytes.Equal(fresh, data) {
-			return nil
-		}
-		if writeErr := atomic("core/candidate", fresh, 0640); writeErr != nil {
-			return writeErr
-		}
-		if checkErr := service("start-check"); checkErr != nil {
-			return checkErr
-		}
-		if writeErr := atomic(conf, fresh, 0640); writeErr != nil {
-			return writeErr
-		}
-		changed = true
-		prev = data
 		return nil
 	})
 	return changed, prev, err
 }
 
 func syncCoreBeforeStart(allowApplyStaged bool) error {
-	_, _, err := syncCoreCaddyfile(allowApplyStaged)
+	if !allowApplyStaged {
+		if _, err := recoverApply(false); err != nil {
+			return err
+		}
+	}
+	// When called from panel sync-core (allowApplyStaged == true), caddy is about to launch
+	// from disk directly, so do NOT mark reload_pending. When called from web startCore
+	// (allowApplyStaged == false), mark reload_pending so startCore upgrades a no-op start
+	// into reload-or-restart if core was already running.
+	_, _, err := syncCoreCaddyfile(allowApplyStaged, !allowApplyStaged)
 	return err
 }
 
+func startCore(op string) error {
+	if err := syncCoreBeforeStart(false); err != nil {
+		return err
+	}
+	pending, err := get("reload_pending")
+	if err != nil {
+		return err
+	}
+	if op == "start" && pending != "" {
+		op = "reload-or-restart"
+	}
+	if err := service(op); err != nil {
+		return err
+	}
+	// A plain systemd start can be a no-op. If another process queued a
+	// reload during this call, only an actual reload/restart may acknowledge it.
+	if op == "start" {
+		return nil
+	}
+	return set("reload_pending", "")
+}
+
 func expire() error {
+	if _, err := recoverApply(false); err != nil {
+		return err
+	}
 	if !exists(conf) || !running() {
 		return nil
 	}
-	changed, prev, err := syncCoreCaddyfile(false)
-	if err != nil || !changed {
+	wasPending, err := get("reload_pending")
+	if err != nil {
+		return err
+	}
+	changed, prev, err := syncCoreCaddyfile(false, true)
+	if err != nil {
+		return err
+	}
+	pending, err := get("reload_pending")
+	if err != nil || pending == "" {
 		return err
 	}
 	if err := service("reload"); err != nil {
-		_ = atomic(conf, prev, 0640)
+		if changed {
+			err = errors.Join(err, withSyncLock(func() error {
+				return atomic(conf, prev, 0640)
+			}))
+			if wasPending == "" {
+				_ = set("reload_pending", "")
+			}
+		}
 		return err
 	}
-	return nil
+	return set("reload_pending", "")
 }
 
 func scheduler() {

@@ -84,6 +84,22 @@ func TestApplyRollback(t *testing.T) {
 	if got.Title != "next" {
 		t.Fatal(got.Title)
 	}
+	before, err := os.ReadFile(conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("CREATE TRIGGER fail_journal BEFORE INSERT ON kv WHEN NEW.k='pending_apply' BEGIN SELECT RAISE(ABORT,'journal unavailable'); END"); err != nil {
+		t.Fatal(err)
+	}
+	c.Title = "uncommitted"
+	actions = nil
+	if _, err := apply(c); err == nil || !strings.Contains(err.Error(), "journal unavailable") {
+		t.Fatalf("expected journal failure: %v", err)
+	}
+	after, err := os.ReadFile(conf)
+	if err != nil || string(before) != string(after) || strings.Join(actions, ",") != "start-check" {
+		t.Fatal("journal failure changed live configuration", err, actions)
+	}
 }
 
 func fixture(t *testing.T) {

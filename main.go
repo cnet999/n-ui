@@ -1451,20 +1451,14 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 		if !exists("core/caddy") || !exists(conf) {
 			return nil, errors.New("请先安装核心并应用配置")
 		}
-		if err := syncCoreBeforeStart(false); err != nil {
-			return nil, err
-		}
-		return "ok", service("start")
+		return "ok", startCore("start")
 	case "stop":
 		return "ok", service("stop")
 	case "restart":
 		if !exists("core/caddy") || !exists(conf) {
 			return nil, errors.New("请先安装核心并应用配置")
 		}
-		if err := syncCoreBeforeStart(false); err != nil {
-			return nil, err
-		}
-		return "ok", service("restart")
+		return "ok", startCore("restart")
 	}
 	return nil, errors.New("未知操作")
 }

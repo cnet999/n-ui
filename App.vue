@@ -2304,7 +2304,7 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                         </button>
                       </div>
                       <p class="hint">
-                        适用于 sing-box 1.13+ 客户端（Android / iOS / macOS / Windows / Linux），请确保代理域名证书受客户端信任。
+                        请使用支持对应协议出站的 sing-box 1.13+ 构建。Windows 需可加载 libcronet.dll，Linux purego 构建需可加载 libcronet.so。请使用客户端信任的域名证书。
                       </p>
                     </div>
                   </div>

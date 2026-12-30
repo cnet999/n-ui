@@ -11,7 +11,7 @@ func commitConfig(data []byte, nextPath *string) error {
 	if _, err = tx.Exec("INSERT OR REPLACE INTO kv VALUES('config',?)", string(data)); err != nil {
 		return err
 	}
-	if _, err = tx.Exec("DELETE FROM kv WHERE k='draft'"); err != nil {
+	if _, err = tx.Exec("DELETE FROM kv WHERE k IN ('draft','pending_apply','reload_pending')"); err != nil {
 		return err
 	}
 	if _, err = tx.Exec("DELETE FROM subscriptions WHERE account_id NOT IN (SELECT json_extract(value,'$.ID') FROM json_each(?, '$.Accounts') WHERE json_extract(value,'$.ID') IS NOT NULL)", string(data)); err != nil {
