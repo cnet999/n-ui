@@ -61,9 +61,21 @@ type TaskStatus = {
   started?: string;
 };
 
+type DomainSite = {
+  Domain: string;
+  Mode?: "inherit" | "template" | "zip" | "reverse";
+  Upstream?: string;
+  Site?: "studio" | "journal";
+  Title?: string;
+  Description?: string;
+  Bundle?: string;
+};
+
 type ExportData = {
   accountName: string;
   format: "generic" | "singbox";
+  host?: string;
+  domains?: string[];
   listen?: string;
   proxy?: string;
   uri?: string;
@@ -209,6 +221,9 @@ const subscription = ref<{
 } | null>(null);
 const exportBox = ref<ExportData | null>(null);
 
+const extraDomainInput = ref("");
+const siteTarget = ref("primary");
+
 const provider = ref("cf"),
   extra = ref(""),
   mail = ref(""),
@@ -216,7 +231,7 @@ const provider = ref("cf"),
   keys = ref<Record<string, string>>({});
 
 const providers: Record<string, string[]> = {
-  cf: ["Cloudflare", "CF_Token", "CF_Account_ID"],
+  cf: ["Cloudflare", "CF_Token"],
   ali: ["阿里云", "Ali_Key", "Ali_Secret"],
   dp: ["DNSPod", "DP_Id", "DP_Key"],
   huaweicloud: [
@@ -431,6 +446,95 @@ const canSubmitCredentials = computed(() => {
   return true;
 });
 
+const allDomains = computed<string[]>(() => {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const primary = (c.value?.Domain || "").trim().toLowerCase();
+  if (primary) {
+    seen.add(primary);
+    out.push(primary);
+  }
+  const extras: DomainSite[] = Array.isArray(c.value?.ExtraDomains)
+    ? c.value.ExtraDomains
+    : [];
+  for (const ed of extras) {
+    const d = (ed?.Domain || "").trim().toLowerCase();
+    if (d && !seen.has(d)) {
+      seen.add(d);
+      out.push(d);
+    }
+  }
+  return out;
+});
+
+const activeExtraSite = computed<DomainSite | null>(() => {
+  if (siteTarget.value === "primary") return null;
+  const extras: DomainSite[] = Array.isArray(c.value?.ExtraDomains)
+    ? c.value.ExtraDomains
+    : [];
+  return extras.find((x) => x.Domain === siteTarget.value) || null;
+});
+
+function extraSiteModeLabel(mode?: string) {
+  switch (mode) {
+    case "template":
+      return "独立模板";
+    case "zip":
+      return "独立静态";
+    case "reverse":
+      return "独立反代";
+    default:
+      return "复用主站";
+  }
+}
+
+function addExtraDomain() {
+  const d = extraDomainInput.value.trim().toLowerCase();
+  if (!d) return;
+  if (!Array.isArray(c.value.ExtraDomains)) c.value.ExtraDomains = [];
+  if (allDomains.value.includes(d)) {
+    setFeedback(`域名 ${d} 已存在`, true);
+    return;
+  }
+  if (1 + c.value.ExtraDomains.length >= 10) {
+    setFeedback("最多支持配置 10 个域名（1 个主域名 + 9 个附加域名）", true);
+    return;
+  }
+  if (
+    d.length > 253 ||
+    !/^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?[.])+([a-z]{2,63}|xn--[a-z0-9-]{2,59})$/.test(
+      d,
+    )
+  ) {
+    setFeedback("请输入有效域名，例如 node2.example.com", true);
+    return;
+  }
+  c.value.ExtraDomains.push({
+    Domain: d,
+    Mode: "inherit",
+    Site: "studio",
+    Title: "林间工作室",
+    Description: "记录城市、自然与日常生活。",
+    Upstream: "",
+    Bundle: "",
+  });
+  extraDomainInput.value = "";
+}
+
+function removeExtraDomain(idx: number) {
+  if (!Array.isArray(c.value.ExtraDomains)) return;
+  const removed = c.value.ExtraDomains[idx];
+  c.value.ExtraDomains.splice(idx, 1);
+  if (removed && siteTarget.value === removed.Domain) {
+    siteTarget.value = "primary";
+  }
+}
+
+function openExtraSiteConfig(dom: string) {
+  siteTarget.value = dom;
+  page.value = 2;
+}
+
 const file = (e: Event) => (e.target as HTMLInputElement).files?.[0];
 
 function qrRects(rows: string[]) {
@@ -573,6 +677,17 @@ async function load(resetAll = false) {
   subscription.value = null;
   c.value = structuredClone(JSON.parse(JSON.stringify(src)));
   if (!Array.isArray(c.value.Accounts)) c.value.Accounts = [];
+  if (!Array.isArray(c.value.ExtraDomains)) c.value.ExtraDomains = [];
+  for (const ed of c.value.ExtraDomains) {
+    if (!ed.Mode) ed.Mode = "inherit";
+    if (!ed.Site) ed.Site = "studio";
+  }
+  if (
+    siteTarget.value !== "primary" &&
+    !c.value.ExtraDomains.some((x: DomainSite) => x.Domain === siteTarget.value)
+  ) {
+    siteTarget.value = "primary";
+  }
   editorBaseline.value = JSON.stringify(c.value);
   if (page.value === 5) {
     await loadAudit();
@@ -1019,10 +1134,11 @@ function openExport(
   a: User,
   proto: "https" | "quic" = "https",
   format: "generic" | "singbox" = "generic",
-  opts?: { tun?: boolean; origin?: string },
+  opts?: { tun?: boolean; origin?: string; host?: string },
 ) {
   const sameBox = exportBox.value?.accountName === a.Name;
   const tun = opts?.tun ?? (sameBox ? exportBox.value?.tun !== false : true);
+  const host = opts?.host ?? (sameBox ? exportBox.value?.host || "" : "");
   const resolvedOrigin =
     format === "singbox"
       ? opts?.origin !== undefined
@@ -1035,6 +1151,7 @@ function openExport(
       proto,
       format,
     });
+    if (host) params.set("host", host);
     if (format === "singbox") {
       params.set("tun", tun ? "1" : "0");
       if (resolvedOrigin) params.set("origin", resolvedOrigin);
@@ -1067,6 +1184,7 @@ function applySingboxOrigin(a: User) {
   externalOrigin.value = origin;
   openExport(a, exportBox.value.proto, "singbox", {
     tun: exportBox.value.tun !== false,
+    host: exportBox.value.host,
     origin,
   });
 }
@@ -1085,9 +1203,15 @@ function downloadExportJSON() {
   link.href = URL.createObjectURL(
     new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }),
   );
+  const hostSuffix =
+    exportBox.value.domains &&
+    exportBox.value.domains.length > 1 &&
+    exportBox.value.host
+      ? `-${exportBox.value.host}`
+      : "";
   link.download = isSingbox
-    ? `${exportBox.value.accountName}-singbox-${exportBox.value.proto}.json`
-    : `${exportBox.value.accountName}-${exportBox.value.proto}.json`;
+    ? `${exportBox.value.accountName}${hostSuffix}-singbox-${exportBox.value.proto}.json`
+    : `${exportBox.value.accountName}${hostSuffix}-${exportBox.value.proto}.json`;
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
   setFeedback("配置包含账号口令，请妥善保管", false);
@@ -1115,7 +1239,7 @@ function time(e: Event) {
   return s ? new Date(s).toISOString() : "";
 }
 
-function zip(e: Event) {
+function zip(e: Event, target?: DomainSite | null) {
   const input = e.target as HTMLInputElement;
   const f = file(e);
   if (!f) return;
@@ -1124,12 +1248,19 @@ function zip(e: Event) {
     isHTML ? "上传网页" : "解压",
     async () => {
       try {
-        c.value.Bundle = await api(isHTML ? "bundle?type=html" : "bundle", f);
+        const id = await api(isHTML ? "bundle?type=html" : "bundle", f);
+        if (target) {
+          target.Bundle = id;
+        } else {
+          c.value.Bundle = id;
+        }
       } catch (err) {
         input.value = "";
         throw err;
       }
-      return `已暂存 ${f.name}，请保存并应用`;
+      return target
+        ? `已为 ${target.Domain} 暂存 ${f.name}，请保存并应用`
+        : `已暂存 ${f.name}，请保存并应用`;
     },
     "",
   );
@@ -1141,7 +1272,9 @@ function requestCert(dns: boolean) {
     async () => {
       const dom = (c.value.Domain || "").trim().toLowerCase();
       c.value.Domain = dom;
-      if (!dom) throw Error("请先在「代理与账号」中填写域名");
+      const domains = allDomains.value;
+      if (!dom || !domains.length)
+        throw Error("请先在「代理与账号」中填写域名");
       if (dns) {
         let creds: Record<string, string> = keys.value;
         if (provider.value === "other") {
@@ -1160,6 +1293,7 @@ function requestCert(dns: boolean) {
         }
         const t: TaskStatus = await api("dns", {
           Domain: dom,
+          Domains: domains,
           Email: mail.value.trim(),
           Provider:
             provider.value === "other" ? extra.value.trim() : provider.value,
@@ -1168,10 +1302,13 @@ function requestCert(dns: boolean) {
         });
         task.value = t;
         schedulePoll(t.id);
-        return "DNS 证书签发已在后台启动，可继续浏览页面";
+        return domains.length > 1
+          ? `已启动多域名（${domains.length} 个）DNS 证书签发，可继续浏览页面`
+          : "DNS 证书签发已在后台启动，可继续浏览页面";
       }
       const v = await api("cert", {
         Domain: dom,
+        Domains: domains,
         Chain: await cert.value?.text(),
         Key: await key.value?.text(),
       });
@@ -1396,7 +1533,14 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
   <div class="shell" v-else>
     <aside>
       <div class="aside-top">
-        <div class="brand-lockup" :title="sidebarCollapsed ? 'n-ui' : undefined">
+        <div
+          class="brand-lockup"
+          :title="
+            sidebarCollapsed
+              ? `n-ui v${state.panelVersion || ''}`
+              : undefined
+          "
+        >
           <span class="brand-mark" aria-hidden="true">
             <svg viewBox="0 0 28 28" fill="none">
               <rect
@@ -1418,6 +1562,9 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
             </svg>
           </span>
           <span class="brand-name">n-ui</span>
+          <span v-if="state.panelVersion" class="brand-ver mono"
+            >v{{ state.panelVersion }}</span
+          >
         </div>
       </div>
 
@@ -1806,11 +1953,15 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
           <section>
             <div class="card-head">
               <h3><Server aria-hidden="true" />代理入口</h3>
-              <span class="pill info">单站多账号</span>
+              <span class="pill info">{{
+                c.ExtraDomains?.length
+                  ? `多域名 (${1 + c.ExtraDomains.length}) · 多账号`
+                  : "单站多账号"
+              }}</span>
             </div>
             <div class="pair">
               <label
-                >服务域名<input
+                >主服务域名<input
                   v-model.trim="c.Domain"
                   placeholder="site.example.com"
               /></label>
@@ -1822,6 +1973,59 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                   v-model.number="c.Port"
               /></label>
             </div>
+
+            <div class="extra-domains-box">
+              <label
+                >附加域名（可选，最多 9 个，可分别配置不同伪装网站）
+                <div class="row input-group">
+                  <input
+                    v-model.trim="extraDomainInput"
+                    placeholder="node2.example.org"
+                    @keydown.enter.prevent="addExtraDomain"
+                  />
+                  <button
+                    type="button"
+                    :disabled="!extraDomainInput.trim()"
+                    @click="addExtraDomain"
+                  >
+                    <Plus aria-hidden="true" />添加域名
+                  </button>
+                </div>
+              </label>
+              <div v-if="c.ExtraDomains?.length" class="domain-chips">
+                <div
+                  v-for="(ed, idx) in c.ExtraDomains as DomainSite[]"
+                  :key="ed.Domain"
+                  class="domain-chip"
+                >
+                  <span class="mono">{{ ed.Domain }}</span>
+                  <span
+                    class="pill"
+                    :class="
+                      ed.Mode && ed.Mode !== 'inherit' ? 'info' : 'muted'
+                    "
+                    >{{ extraSiteModeLabel(ed.Mode) }}</span
+                  >
+                  <button
+                    type="button"
+                    class="btn-xs"
+                    @click="openExtraSiteConfig(ed.Domain)"
+                  >
+                    配置网站
+                  </button>
+                  <button
+                    type="button"
+                    class="icon-btn-xs"
+                    :aria-label="'删除附加域名 ' + ed.Domain"
+                    title="移除该域名"
+                    @click="removeExtraDomain(idx)"
+                  >
+                    <X aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            </div>
+
             <label class="toggle-row">
               <input type="checkbox" class="switch" v-model="c.QUIC" />
               <span
@@ -1830,7 +2034,7 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
               >
             </label>
             <p class="hint">
-              保留原站可选 8443 并配合 DNS 证书。接管 443 前请先把原站迁至内部端口再配置反向代理。
+              保留原站可选 8443 并配合 DNS 证书。443 自动证书支持不同根域名；非 443 端口需单张证书覆盖全部域名。附加域名默认复用主站，也可在「网站部署」各自设置独立页面。
             </p>
           </section>
 
@@ -2099,6 +2303,25 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                           QUIC (H3)
                         </button>
                       </div>
+                      <select
+                        v-if="exportBox.domains && exportBox.domains.length > 1"
+                        class="share-host-select mono"
+                        aria-label="导出域名"
+                        :value="exportBox.host"
+                        @change="
+                          openExport(a, exportBox.proto, exportBox.format, {
+                            host: ($event.target as HTMLSelectElement).value,
+                          })
+                        "
+                      >
+                        <option
+                          v-for="dom in exportBox.domains"
+                          :key="dom"
+                          :value="dom"
+                        >
+                          {{ dom }}
+                        </option>
+                      </select>
                     </div>
                     <button
                       type="button"
@@ -2317,82 +2540,209 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
         <!-- ==================== Page 2: Site Deployment ==================== -->
         <template v-if="page === 2">
           <section>
-            <div class="card-head">
-              <h3><Globe2 aria-hidden="true" />发布方式</h3>
-              <div class="seg-tabs">
+            <div v-if="c.ExtraDomains?.length" class="site-target-bar">
+              <span class="site-target-label">配置域名</span>
+              <div class="seg-tabs" role="tablist" aria-label="选择网站目标域名">
                 <button
-                  v-for="(v, k) in {
-                    template: '内置模板',
-                    zip: '静态网站',
-                    reverse: '反向代理',
-                  }"
-                  :key="k"
                   type="button"
-                  :class="{ primary: c.Mode === k }"
-                  @click="c.Mode = k"
+                  :class="{ primary: siteTarget === 'primary' }"
+                  @click="siteTarget = 'primary'"
                 >
-                  {{ v }}
+                  主站 · {{ c.Domain || "未填写" }}
+                </button>
+                <button
+                  v-for="ed in c.ExtraDomains as DomainSite[]"
+                  :key="ed.Domain"
+                  type="button"
+                  :class="{ primary: siteTarget === ed.Domain }"
+                  @click="siteTarget = ed.Domain"
+                >
+                  {{ ed.Domain }}
                 </button>
               </div>
             </div>
 
-            <template v-if="c.Mode === 'template'">
-              <div class="pair">
+            <!-- Primary domain site configuration -->
+            <template v-if="!activeExtraSite">
+              <div class="card-head">
+                <h3><Globe2 aria-hidden="true" />发布方式</h3>
+                <div class="seg-tabs">
+                  <button
+                    v-for="(v, k) in {
+                      template: '内置模板',
+                      zip: '静态网站',
+                      reverse: '反向代理',
+                    }"
+                    :key="k"
+                    type="button"
+                    :class="{ primary: c.Mode === k }"
+                    @click="c.Mode = k"
+                  >
+                    {{ v }}
+                  </button>
+                </div>
+              </div>
+
+              <template v-if="c.Mode === 'template'">
+                <div class="pair">
+                  <label
+                    >模板<select v-model="c.Site">
+                      <option value="studio">林间 · 工作室</option>
+                      <option value="journal">夜读 · 日志</option>
+                    </select></label
+                  >
+                  <label>网站标题<input v-model="c.Title" /></label>
+                </div>
+                <label>正文<textarea v-model="c.Description" rows="4" /></label>
+                <div class="browser-frame">
+                  <div class="browser-bar" aria-hidden="true">
+                    <span class="b-dots"><i></i><i></i><i></i></span>
+                    <span class="b-url mono">
+                      https://{{ c.Domain || "site.example.com" }}/
+                    </span>
+                  </div>
+                  <div class="preview" :class="c.Site">
+                    <span class="preview-kicker">{{
+                      c.Site === "studio" ? "林间工作室" : "夜读日志"
+                    }}</span>
+                    <h2>{{ c.Title }}</h2>
+                    <p>{{ c.Description }}</p>
+                  </div>
+                </div>
+              </template>
+
+              <template v-if="c.Mode === 'zip'">
                 <label
-                  >模板<select v-model="c.Site">
-                    <option value="studio">林间 · 工作室</option>
-                    <option value="journal">夜读 · 日志</option>
-                  </select></label
-                >
-                <label>网站标题<input v-model="c.Title" /></label>
-              </div>
-              <label>正文<textarea v-model="c.Description" rows="4" /></label>
-              <div class="browser-frame">
-                <div class="browser-bar" aria-hidden="true">
-                  <span class="b-dots"><i></i><i></i><i></i></span>
-                  <span class="b-url mono">
-                    https://{{ c.Domain || "site.example.com" }}/
-                  </span>
-                </div>
-                <div class="preview" :class="c.Site">
-                  <span class="preview-kicker">{{
-                    c.Site === "studio" ? "林间工作室" : "夜读日志"
-                  }}</span>
-                  <h2>{{ c.Title }}</h2>
-                  <p>{{ c.Description }}</p>
-                </div>
-              </div>
+                  >上传单个 HTML 文件（.html / .htm）或根目录含 index.html 的
+                  ZIP 压缩包<input
+                    type="file"
+                    accept=".html,.htm,.zip,text/html,application/zip"
+                    @change="zip($event)"
+                  />
+                  <span v-if="c.Bundle" class="pill ok" style="margin-top: 8px"
+                    >已暂存 {{ c.Bundle.slice(0, 8) }}</span
+                  >
+                </label>
+                <p class="hint">
+                  直接上传 HTML 文件将自动保存为首页 index.html（单文件上限 16
+                  MiB）；多文件站点请打包为 ZIP 且根目录包含 index.html。
+                </p>
+              </template>
+
+              <template v-if="c.Mode === 'reverse'">
+                <label
+                  >已有网站或伪装目标地址<input
+                    class="mono"
+                    v-model.trim="c.Upstream"
+                    placeholder="http://127.0.0.1:8080 或 https://example.org"
+                /></label>
+                <p class="hint">
+                  支持反代本机服务（如 http://127.0.0.1:8080）或外部 HTTPS
+                  网站作为伪装站（如 https://example.org，将自动改写上游 Host
+                  头）。
+                </p>
+              </template>
             </template>
 
-            <template v-if="c.Mode === 'zip'">
-              <label
-                >上传单个 HTML 文件（.html / .htm）或根目录含 index.html 的 ZIP
-                压缩包<input
-                  type="file"
-                  accept=".html,.htm,.zip,text/html,application/zip"
-                  @change="zip"
-                />
-                <span v-if="c.Bundle" class="pill ok" style="margin-top: 8px"
-                  >已暂存 {{ c.Bundle.slice(0, 8) }}</span
-                >
-              </label>
-              <p class="hint">
-                直接上传 HTML 文件将自动保存为首页 index.html（单文件上限 16
-                MiB）；多文件站点请打包为 ZIP 且根目录包含 index.html。
-              </p>
-            </template>
+            <!-- Independent site configuration for an extra domain -->
+            <template v-else>
+              <div class="card-head">
+                <h3>
+                  <Globe2 aria-hidden="true" />{{ activeExtraSite.Domain }} ·
+                  独立站点
+                </h3>
+                <div class="seg-tabs">
+                  <button
+                    v-for="(v, k) in {
+                      inherit: '复用主站',
+                      template: '内置模板',
+                      zip: '静态网站',
+                      reverse: '反向代理',
+                    }"
+                    :key="k"
+                    type="button"
+                    :class="{
+                      primary: (activeExtraSite.Mode || 'inherit') === k,
+                    }"
+                    @click="activeExtraSite.Mode = k as DomainSite['Mode']"
+                  >
+                    {{ v }}
+                  </button>
+                </div>
+              </div>
 
-            <template v-if="c.Mode === 'reverse'">
-              <label
-                >已有网站或伪装目标地址<input
-                  class="mono"
-                  v-model.trim="c.Upstream"
-                  placeholder="http://127.0.0.1:8080 或 https://example.org"
-              /></label>
-              <p class="hint">
-                支持反代本机服务（如 http://127.0.0.1:8080）或外部 HTTPS
-                网站作为伪装站（如 https://example.org，将自动改写上游 Host 头）。
+              <p
+                v-if="!activeExtraSite.Mode || activeExtraSite.Mode === 'inherit'"
+                class="hint"
+              >
+                当前域名默认展示与主域名（{{ c.Domain || "未填写" }}）相同的网站页面。切换到上方「内置模板」「静态网站」或「反向代理」即可为该域名配置完全独立的展示页面。
               </p>
+
+              <template v-if="activeExtraSite.Mode === 'template'">
+                <div class="pair">
+                  <label
+                    >模板<select v-model="activeExtraSite.Site">
+                      <option value="studio">林间 · 工作室</option>
+                      <option value="journal">夜读 · 日志</option>
+                    </select></label
+                  >
+                  <label
+                    >网站标题<input v-model="activeExtraSite.Title"
+                  /></label>
+                </div>
+                <label
+                  >正文<textarea v-model="activeExtraSite.Description" rows="4"
+                /></label>
+                <div class="browser-frame">
+                  <div class="browser-bar" aria-hidden="true">
+                    <span class="b-dots"><i></i><i></i><i></i></span>
+                    <span class="b-url mono">
+                      https://{{ activeExtraSite.Domain }}/
+                    </span>
+                  </div>
+                  <div class="preview" :class="activeExtraSite.Site || 'studio'">
+                    <span class="preview-kicker">{{
+                      (activeExtraSite.Site || "studio") === "studio"
+                        ? "林间工作室"
+                        : "夜读日志"
+                    }}</span>
+                    <h2>{{ activeExtraSite.Title }}</h2>
+                    <p>{{ activeExtraSite.Description }}</p>
+                  </div>
+                </div>
+              </template>
+
+              <template v-if="activeExtraSite.Mode === 'zip'">
+                <label
+                  >为 {{ activeExtraSite.Domain }} 上传单个 HTML 文件（.html /
+                  .htm）或含 index.html 的 ZIP 压缩包<input
+                    type="file"
+                    accept=".html,.htm,.zip,text/html,application/zip"
+                    @change="zip($event, activeExtraSite)"
+                  />
+                  <span
+                    v-if="activeExtraSite.Bundle"
+                    class="pill ok"
+                    style="margin-top: 8px"
+                    >已暂存 {{ activeExtraSite.Bundle.slice(0, 8) }}</span
+                  >
+                </label>
+                <p class="hint">
+                  与主域名静态站点相互隔离，上传后点击右上角「保存并应用」生效。
+                </p>
+              </template>
+
+              <template v-if="activeExtraSite.Mode === 'reverse'">
+                <label
+                  >目标反代地址<input
+                    class="mono"
+                    v-model.trim="activeExtraSite.Upstream"
+                    placeholder="http://127.0.0.1:8081 或 https://example.org"
+                /></label>
+                <p class="hint">
+                  仅对访问 {{ activeExtraSite.Domain }} 的浏览器请求生效，不影响主域名展示页面。
+                </p>
+              </template>
             </template>
           </section>
         </template>
@@ -2403,23 +2753,35 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
             <div class="card-head">
               <h3>
                 <ShieldCheck aria-hidden="true" />证书来源 ·
-                {{ c.Domain || "请先配置域名" }}
+                {{
+                  allDomains.length > 1
+                    ? `${allDomains[0]} + ${allDomains.length - 1} 个附加域名`
+                    : c.Domain || "请先配置域名"
+                }}
               </h3>
               <span class="pill" :class="certBadgeClass">
                 {{ state.expiry || "未知到期日" }}
               </span>
             </div>
+            <div v-if="allDomains.length > 1" class="domain-chips compact-chips">
+              <span v-for="dom in allDomains" :key="dom" class="pill muted mono">{{
+                dom
+              }}</span>
+            </div>
             <p class="hint" :class="{ bad: !Number.isNaN(days) && days <= 30 }">
-              当前证书到期日期 {{ state.expiry || "未知" }}
+              当前证书最早到期日期 {{ state.expiry || "未知" }}
               {{ !Number.isNaN(days) && days <= 30 ? "· 请及时续期" : "" }}
             </p>
             <label
               >托管方式<select v-model="c.Cert">
-                <option value="auto">Let’s Encrypt 自动管理（443）</option>
+                <option value="auto">Let’s Encrypt 自动管理（443，支持跨根域名）</option>
                 <option value="file">本地路径 / 上传 / DNS 签发</option>
               </select></label
             >
             <template v-if="c.Cert === 'file'">
+              <p v-if="allDomains.length > 1" class="hint">
+                当前配置了 {{ allDomains.length }} 个域名：上传或本地证书须包含全部域名（多域名 SAN 或通配符证书），或使用下方 DNS 自动签发一次性申请。
+              </p>
               <div class="pair">
                 <label
                   >完整证书链路径<input
@@ -2466,6 +2828,9 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
             <p class="hint">
               使用前请先在服务器执行 <code>sudo navie tools</code> 安装
               acme.sh。签发在后台执行，完成后点击「保存并应用」。
+              <template v-if="allDomains.length > 1">
+                本次将同时为全部 {{ allDomains.length }} 个域名签发同一张 SAN 证书（需归属同一 DNS 服务商）。
+              </template>
             </p>
             <div class="pair">
               <label
@@ -2477,10 +2842,40 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
               >
               <label>联系邮箱<input type="email" v-model.trim="mail" /></label>
               <label v-for="k in providers[provider].slice(1)" :key="k"
-                >{{ k
-                }}<input type="password" autocomplete="off" v-model="keys[k]"
+                >{{ k === "CF_Token" ? "CF_Token（API 令牌）" : k
+                }}<input
+                  type="password"
+                  autocomplete="off"
+                  v-model="keys[k]"
+                  :placeholder="
+                    k === 'CF_Token' ? '填写 Cloudflare API Token' : ''
+                  "
               /></label>
             </div>
+            <template v-if="provider === 'cf'">
+              <p class="hint">
+                Cloudflare 只需填写 <code>CF_Token</code>（推荐区域权限：<code>Zone:DNS:Edit</code> + <code>Zone:Zone:Read</code>），无需填写 Account ID。
+              </p>
+              <details class="adv-details">
+                <summary>高级可选参数（CF_Zone_ID / CF_Account_ID，一般留空）</summary>
+                <div class="pair">
+                  <label
+                    >CF_Zone_ID（可选 · 无 Zone:Read 权限的单一根域名 Token 时填写）<input
+                      type="password"
+                      autocomplete="off"
+                      v-model="keys.CF_Zone_ID"
+                      placeholder="一般留空"
+                  /></label>
+                  <label
+                    >CF_Account_ID（可选 · 仅多账号同名域名消歧时填写）<input
+                      type="password"
+                      autocomplete="off"
+                      v-model="keys.CF_Account_ID"
+                      placeholder="一般留空"
+                  /></label>
+                </div>
+              </details>
+            </template>
             <template v-if="provider === 'other'">
               <label
                 >acme.sh 插件名（省略 dns_）<input v-model.trim="extra"
@@ -2494,7 +2889,11 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
             </template>
             <label class="toggle-row">
               <input type="checkbox" class="switch" v-model="wild" />
-              <span>同时签发 *.{{ c.Domain }}</span>
+              <span>{{
+                allDomains.length > 1
+                  ? `同时为全部 ${allDomains.length} 个域名签发通配符证书（*.域名）`
+                  : `同时签发 *.${c.Domain}`
+              }}</span>
             </label>
             <button
               type="button"

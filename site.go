@@ -14,12 +14,16 @@ import (
 )
 
 func publish(c Config) (string, error) {
+	return publishSite(c.Site, c.Title, c.Description)
+}
+
+func publishSite(siteStyle, title, description string) (string, error) {
 	id := token()
 	dir := "public/" + id
 	if e := os.MkdirAll(dir, 0750); e != nil {
 		return "", e
 	}
-	page, err := templatePage(c)
+	page, err := templatePageFields(siteStyle, title, description)
 	if err != nil {
 		return "", err
 	}
@@ -27,17 +31,30 @@ func publish(c Config) (string, error) {
 }
 
 func templateMatches(id string, c Config) bool {
+	return templateSiteMatches(id, c.Site, c.Title, c.Description)
+}
+
+func templateSiteMatches(id, siteStyle, title, description string) bool {
 	actual, err := os.ReadFile("public/" + id + "/index.html")
 	if err != nil {
 		return false
 	}
-	expected, err := templatePage(c)
+	expected, err := templatePageFields(siteStyle, title, description)
 	return err == nil && bytes.Equal(actual, expected)
 }
 
 func templatePage(c Config) ([]byte, error) {
+	return templatePageFields(c.Site, c.Title, c.Description)
+}
+
+func templatePageFields(siteStyle, title, description string) ([]byte, error) {
 	var b bytes.Buffer
-	e := template.Must(template.New("page").Parse(`<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.Title}}</title><style>body{margin:0;background:#f8f4ea;color:#203d36;font:18px/1.8 Georgia,serif}main{margin:auto;max-width:970px;padding:6vw}header{border-bottom:1px solid;padding-bottom:24px;letter-spacing:4px}h1{font-size:clamp(40px,7vw,100px);line-height:1.15;margin:10vh 0 30px}p{white-space:pre-wrap;max-width:46em}svg{width:100%;margin-top:5vh}{{if eq .Site "journal"}}body{background:#162338;color:#ffd99f}main{max-width:760px}{{end}}</style><main><header>{{if eq .Site "studio"}}FIELD STUDIO{{else}}DAILY JOURNAL{{end}}</header><h1>{{.Title}}</h1><p>{{.Description}}</p><svg viewBox="0 0 900 230" fill="currentColor"><circle cx="640" cy="81" r="56" fill="#ed8e63"/><path opacity=".35" d="M0 120Q250 230 400 90T900 150V230H0Z"/><path d="M0 175Q190 40 395 160T900 125V230H0Z"/></svg></main></html>`)).Execute(&b, c)
+	data := struct {
+		Site        string
+		Title       string
+		Description string
+	}{Site: siteStyle, Title: title, Description: description}
+	e := template.Must(template.New("page").Parse(`<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.Title}}</title><style>body{margin:0;background:#f8f4ea;color:#203d36;font:18px/1.8 Georgia,serif}main{margin:auto;max-width:970px;padding:6vw}header{border-bottom:1px solid;padding-bottom:24px;letter-spacing:4px}h1{font-size:clamp(40px,7vw,100px);line-height:1.15;margin:10vh 0 30px}p{white-space:pre-wrap;max-width:46em}svg{width:100%;margin-top:5vh}{{if eq .Site "journal"}}body{background:#162338;color:#ffd99f}main{max-width:760px}{{end}}</style><main><header>{{if eq .Site "studio"}}FIELD STUDIO{{else}}DAILY JOURNAL{{end}}</header><h1>{{.Title}}</h1><p>{{.Description}}</p><svg viewBox="0 0 900 230" fill="currentColor"><circle cx="640" cy="81" r="56" fill="#ed8e63"/><path opacity=".35" d="M0 120Q250 230 400 90T900 150V230H0Z"/><path d="M0 175Q190 40 395 160T900 125V230H0Z"/></svg></main></html>`)).Execute(&b, data)
 	if e != nil {
 		return nil, e
 	}

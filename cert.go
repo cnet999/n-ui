@@ -48,7 +48,19 @@ func checkPair(c Config) error {
 	if time.Now().After(crt.NotAfter) || time.Now().Before(crt.NotBefore) {
 		return errors.New("证书不在有效期内")
 	}
-	return crt.VerifyHostname(c.Domain)
+	domains := configDomains(c)
+	if len(domains) == 0 {
+		return errors.New("请先填写有效域名")
+	}
+	for _, d := range domains {
+		if err := crt.VerifyHostname(d); err != nil {
+			if len(domains) == 1 {
+				return err
+			}
+			return fmt.Errorf("证书未覆盖域名 %s，请上传包含全部域名的多域名/通配符证书或通过 DNS 重新签发（%v）", d, err)
+		}
+	}
+	return nil
 }
 
 func expiry(c Config) string {
@@ -57,16 +69,73 @@ func expiry(c Config) string {
 			return x.NotAfter.Format(time.DateOnly)
 		}
 	}
-	if c.Domain != "" && running() {
-		conn, e := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", "127.0.0.1:"+strconv.Itoa(c.Port), probeTLSConfig(c))
-		if e == nil {
-			defer conn.Close()
-			if len(conn.ConnectionState().PeerCertificates) > 0 {
-				return conn.ConnectionState().PeerCertificates[0].NotAfter.Format(time.DateOnly)
+	domains := configDomains(c)
+	if len(domains) > 0 && running() {
+		var earliest time.Time
+		for _, d := range domains {
+			conn, e := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", "127.0.0.1:"+strconv.Itoa(c.Port), probeTLSConfigForHost(c, d))
+			if e == nil {
+				if len(conn.ConnectionState().PeerCertificates) > 0 {
+					t := conn.ConnectionState().PeerCertificates[0].NotAfter
+					if earliest.IsZero() || t.Before(earliest) {
+						earliest = t
+					}
+				}
+				conn.Close()
 			}
+		}
+		if !earliest.IsZero() {
+			return earliest.Format(time.DateOnly)
 		}
 	}
 	return ""
+}
+
+func parseRequestDomains(primary string, extra []string) ([]string, error) {
+	var raw []string
+	if s := strings.TrimSpace(primary); s != "" {
+		raw = append(raw, s)
+	}
+	raw = append(raw, extra...)
+	var out []string
+	seen := map[string]bool{}
+	for _, item := range raw {
+		d := strings.ToLower(strings.TrimSpace(item))
+		if d == "" {
+			continue
+		}
+		if !domain(d) {
+			return nil, fmt.Errorf("域名无效：%s", d)
+		}
+		if seen[d] {
+			continue
+		}
+		seen[d] = true
+		out = append(out, d)
+	}
+	if len(out) == 0 {
+		return nil, errors.New("请先填写有效域名")
+	}
+	if len(out) > maxConfigDomains {
+		return nil, fmt.Errorf("最多支持 %d 个域名", maxConfigDomains)
+	}
+	return out, nil
+}
+
+func domainBaseTwoLabels(d string) string {
+	parts := strings.Split(d, ".")
+	if len(parts) < 2 {
+		return d
+	}
+	return parts[len(parts)-2] + "." + parts[len(parts)-1]
+}
+
+func buildDomainCheckConfig(domains []string, chain, key string) Config {
+	c := Config{Domain: domains[0], Chain: chain, Key: key}
+	for _, d := range domains[1:] {
+		c.ExtraDomains = append(c.ExtraDomains, DomainSite{Domain: d})
+	}
+	return c
 }
 
 func paths() (Config, error) {
@@ -82,29 +151,35 @@ func dnsCertPaths(dom string) (Config, error) {
 }
 
 func certificate(r *http.Request) (any, error) {
-	var in struct{ Domain, Chain, Key string }
+	var in struct {
+		Domain  string
+		Domains []string
+		Chain   string
+		Key     string
+	}
 	if json.NewDecoder(r.Body).Decode(&in) != nil {
 		return nil, errors.New("请求格式无效")
 	}
-	in.Domain = strings.ToLower(strings.TrimSpace(in.Domain))
-	if !domain(in.Domain) {
-		return nil, errors.New("请先填写有效域名")
+	domains, err := parseRequestDomains(in.Domain, in.Domains)
+	if err != nil {
+		return nil, err
 	}
 	c, e := paths()
 	if e != nil {
 		return nil, e
 	}
-	c.Domain = in.Domain
+	chk := buildDomainCheckConfig(domains, c.Chain, c.Key)
 	if e = atomic(c.Chain, []byte(in.Chain), 0640); e == nil {
 		e = atomic(c.Key, []byte(in.Key), 0640)
 	}
 	if e == nil {
-		e = checkPair(c)
+		e = checkPair(chk)
 	}
 	if e != nil {
 		os.RemoveAll(filepath.Dir(c.Key))
 		return nil, e
 	}
+	c.Domain = domains[0]
 	return c, nil
 }
 
@@ -145,6 +220,7 @@ func sanitizeOutput(out string, creds map[string]string) string {
 
 type dnsReq struct {
 	Domain, Provider, Email string
+	Domains                 []string
 	Wildcard                bool
 	Credentials             map[string]string
 }
@@ -156,10 +232,15 @@ func startDNS(r *http.Request) (any, error) {
 	if json.NewDecoder(r.Body).Decode(&in) != nil {
 		return nil, errors.New("请求格式无效")
 	}
-	in.Domain = strings.ToLower(strings.TrimSpace(in.Domain))
+	domains, err := parseRequestDomains(in.Domain, in.Domains)
+	if err != nil {
+		return nil, err
+	}
+	in.Domain = domains[0]
+	in.Domains = domains
 	in.Provider = strings.TrimSpace(in.Provider)
 	in.Email = strings.TrimSpace(in.Email)
-	if !domain(in.Domain) || !match("[a-z0-9_]+", in.Provider) || !strings.Contains(in.Email, "@") || strings.HasPrefix(in.Email, "-") {
+	if !match("[a-z0-9_]+", in.Provider) || !strings.Contains(in.Email, "@") || strings.HasPrefix(in.Email, "-") {
 		return nil, errors.New("请检查域名、邮箱和服务商")
 	}
 	home := acmeHome
@@ -169,14 +250,38 @@ func startDNS(r *http.Request) (any, error) {
 		return nil, errors.New("请先在服务器运行 sudo navie tools 安装 acme.sh，并确认 DNS 插件可用")
 	}
 	env := os.Environ()
-	for k, v := range in.Credentials {
+	cleaned := map[string]string{}
+	for rawK, rawV := range in.Credentials {
+		k := strings.TrimSpace(rawK)
+		v := strings.TrimSpace(rawV)
 		if v == "" {
 			continue
 		}
 		if !checkPluginOption(data, k) {
 			return nil, fmt.Errorf("参数 %s 未在 DNS 插件中声明", k)
 		}
+		cleaned[k] = v
 		env = append(env, k+"="+v)
+	}
+	in.Credentials = cleaned
+	if len(cleaned) == 0 {
+		if in.Provider == "cf" {
+			return nil, errors.New("请填写 Cloudflare API Token（CF_Token）")
+		}
+		return nil, errors.New("请填写 DNS 服务商 API 凭据")
+	}
+	if in.Provider == "cf" {
+		if cleaned["CF_Token"] == "" && (cleaned["CF_Key"] == "" || cleaned["CF_Email"] == "") {
+			return nil, errors.New("请填写 Cloudflare API Token（CF_Token）")
+		}
+		if cleaned["CF_Zone_ID"] != "" && len(domains) > 1 {
+			base := domainBaseTwoLabels(domains[0])
+			for _, d := range domains[1:] {
+				if domainBaseTwoLabels(d) != base {
+					return nil, errors.New("多个不同根域名不能共用单个 CF_Zone_ID，请留空 CF_Zone_ID 让 acme.sh 自动按 CF_Token 匹配各域名")
+				}
+			}
+		}
 	}
 	return startTask("dns", "正在通过 DNS 验证签发证书…", func(update func(string)) (any, error) {
 		return issueDNS(home, plugin, in, env, update)
@@ -192,10 +297,20 @@ func issueDNS(home, plugin string, in dnsReq, env []string, update func(string))
 		out, err := cmd.CombinedOutput()
 		return sanitizeOutput(string(out), in.Credentials), err
 	}
-	args := []string{"--issue", "--dns", plugin, "--accountemail", in.Email, "-d", in.Domain, "--keylength", "ec-384"}
-	if in.Wildcard {
-		args = append(args, "-d", "*."+in.Domain)
+	domains := in.Domains
+	if len(domains) == 0 && in.Domain != "" {
+		domains = []string{in.Domain}
 	}
+	args := []string{"--issue", "--dns", plugin, "--accountemail", in.Email}
+	seenWild := map[string]bool{}
+	for _, d := range domains {
+		args = append(args, "-d", d)
+		if in.Wildcard && !seenWild[d] {
+			seenWild[d] = true
+			args = append(args, "-d", "*."+d)
+		}
+	}
+	args = append(args, "--keylength", "ec-384")
 	if out, e := run(args...); e != nil && cmdCode(e) != 2 {
 		log.Printf("acme.sh issue failed: %v\n%s", e, out)
 		if out != "" {
@@ -206,11 +321,11 @@ func issueDNS(home, plugin string, in dnsReq, env []string, update func(string))
 	if update != nil {
 		update("正在安装并校验签发的证书…")
 	}
-	c, e := dnsCertPaths(in.Domain)
+	c, e := dnsCertPaths(domains[0])
 	if e != nil {
 		return nil, e
 	}
-	c.Domain = in.Domain
+	chk := buildDomainCheckConfig(domains, c.Chain, c.Key)
 	for _, f := range []string{c.Chain, c.Key} {
 		if !exists(f) {
 			if e = atomic(f, nil, 0640); e != nil {
@@ -220,16 +335,17 @@ func issueDNS(home, plugin string, in dnsReq, env []string, update func(string))
 			_ = os.Chmod(f, 0640)
 		}
 	}
-	if out, e := run("--install-cert", "-d", c.Domain, "--ecc", "--fullchain-file", c.Chain, "--key-file", c.Key, "--reloadcmd", "/usr/local/lib/navie/renew"); e != nil {
+	if out, e := run("--install-cert", "-d", domains[0], "--ecc", "--fullchain-file", c.Chain, "--key-file", c.Key, "--reloadcmd", "/usr/local/lib/navie/renew"); e != nil {
 		log.Printf("acme.sh install-cert failed: %v\n%s", e, out)
 		return nil, errors.New("证书安装失败")
 	}
 	for _, f := range []string{c.Chain, c.Key} {
 		_ = os.Chmod(f, 0640)
 	}
-	if e = checkPair(c); e != nil {
+	if e = checkPair(chk); e != nil {
 		return nil, e
 	}
+	c.Domain = domains[0]
 	return c, nil
 }
 

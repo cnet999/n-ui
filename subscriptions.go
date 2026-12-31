@@ -201,8 +201,11 @@ func singboxImportURI(remoteURL, label string) string {
 }
 
 // buildSingboxConfig builds a sing-box 1.13+ client profile with zero deprecated fields.
-func buildSingboxConfig(c Config, a Account, preferredProto string, includeTUN bool) singboxDocument {
-	host := strings.ToLower(strings.TrimSpace(c.Domain))
+func buildSingboxConfig(c Config, a Account, preferredHost, preferredProto string, includeTUN bool) singboxDocument {
+	domains := configDomains(c)
+	if len(domains) == 0 {
+		domains = []string{strings.ToLower(strings.TrimSpace(c.Domain))}
+	}
 	label := a.Remark
 	if label == "" {
 		label = a.Name
@@ -215,33 +218,50 @@ func buildSingboxConfig(c Config, a Account, preferredProto string, includeTUN b
 	if wantProto != "quic" || !c.QUIC {
 		wantProto = "https"
 	}
+	wantHost := strings.ToLower(strings.TrimSpace(preferredHost))
+	hostMatched := false
+	for _, d := range domains {
+		if d == wantHost {
+			hostMatched = true
+			break
+		}
+	}
+	if !hostMatched {
+		wantHost = domains[0]
+	}
 
+	multi := len(domains) > 1
 	var nodeTags []string
 	var nodeOutbounds []any
 	defaultTag := ""
-	for _, p := range protocols {
-		tag := label + " · " + strings.ToUpper(p)
-		nodeTags = append(nodeTags, tag)
-		if p == wantProto {
-			defaultTag = tag
+	for _, host := range domains {
+		for _, p := range protocols {
+			tag := label + " · " + strings.ToUpper(p)
+			if multi {
+				tag = label + " · " + host + " · " + strings.ToUpper(p)
+			}
+			nodeTags = append(nodeTags, tag)
+			if host == wantHost && p == wantProto {
+				defaultTag = tag
+			}
+			node := singboxNaiveOutbound{
+				Type:       "naive",
+				Tag:        tag,
+				Server:     host,
+				ServerPort: c.Port,
+				Username:   a.Name,
+				Password:   a.Password,
+				TLS: singboxTLS{
+					Enabled:    true,
+					ServerName: host,
+				},
+			}
+			if p == "quic" {
+				node.QUIC = true
+				node.QUICCongestionControl = "bbr"
+			}
+			nodeOutbounds = append(nodeOutbounds, node)
 		}
-		node := singboxNaiveOutbound{
-			Type:       "naive",
-			Tag:        tag,
-			Server:     host,
-			ServerPort: c.Port,
-			Username:   a.Name,
-			Password:   a.Password,
-			TLS: singboxTLS{
-				Enabled:    true,
-				ServerName: host,
-			},
-		}
-		if p == "quic" {
-			node.QUIC = true
-			node.QUICCongestionControl = "bbr"
-		}
-		nodeOutbounds = append(nodeOutbounds, node)
 	}
 	if defaultTag == "" && len(nodeTags) > 0 {
 		defaultTag = nodeTags[0]
@@ -302,12 +322,20 @@ func buildSingboxConfig(c Config, a Account, preferredProto string, includeTUN b
 }
 
 func singboxProfileJSON(c Config, a Account, preferredProto string, includeTUN bool) ([]byte, error) {
-	doc := buildSingboxConfig(c, a, preferredProto, includeTUN)
+	return singboxProfileJSONForHost(c, a, "", preferredProto, includeTUN)
+}
+
+func singboxProfileJSONForHost(c Config, a Account, preferredHost, preferredProto string, includeTUN bool) ([]byte, error) {
+	doc := buildSingboxConfig(c, a, preferredHost, preferredProto, includeTUN)
 	return json.MarshalIndent(doc, "", "  ")
 }
 
 func clashProfile(c Config, a Account) string {
 	quote := func(s string) string { b, _ := json.Marshal(s); return string(b) }
+	domains := configDomains(c)
+	if len(domains) == 0 {
+		domains = []string{strings.ToLower(strings.TrimSpace(c.Domain))}
+	}
 	label := a.Remark
 	if label == "" {
 		label = a.Name
@@ -318,11 +346,18 @@ func clashProfile(c Config, a Account) string {
 	if c.QUIC {
 		protocols = append(protocols, "quic")
 	}
+	multi := len(domains) > 1
 	var names []string
-	for _, p := range protocols {
-		name := quote(label + " · " + strings.ToUpper(p))
-		names = append(names, name)
-		fmt.Fprintf(&out, "  - name: %s\n    type: naive\n    server: %s\n    port: %d\n    username: %s\n    password: %s\n    protocol: %s\n", name, quote(c.Domain), c.Port, quote(a.Name), quote(a.Password), p)
+	for _, host := range domains {
+		for _, p := range protocols {
+			rawName := label + " · " + strings.ToUpper(p)
+			if multi {
+				rawName = label + " · " + host + " · " + strings.ToUpper(p)
+			}
+			name := quote(rawName)
+			names = append(names, name)
+			fmt.Fprintf(&out, "  - name: %s\n    type: naive\n    server: %s\n    port: %d\n    username: %s\n    password: %s\n    protocol: %s\n", name, quote(host), c.Port, quote(a.Name), quote(a.Password), p)
+		}
 	}
 	fmt.Fprintf(&out, "proxy-groups:\n  - name: n-ui\n    type: select\n    proxies: [%s]\nrules:\n  - MATCH,n-ui\n", strings.Join(names, ", "))
 	return out.String()
@@ -369,9 +404,10 @@ func serveSubscription(w http.ResponseWriter, r *http.Request) {
 		if a.ID == id && active(a) {
 			w.Header().Set("Referrer-Policy", "no-referrer")
 			if asSingbox {
+				host := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("host")))
 				proto := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("proto")))
 				includeTUN := strings.TrimSpace(r.URL.Query().Get("tun")) != "0"
-				payload, mErr := singboxProfileJSON(cfg, a, proto, includeTUN)
+				payload, mErr := singboxProfileJSONForHost(cfg, a, host, proto, includeTUN)
 				if mErr != nil {
 					http.Error(w, "生成 sing-box 配置失败", 500)
 					return

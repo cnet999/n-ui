@@ -485,12 +485,27 @@ func exportBackup() (BackupPayload, error) {
 }
 
 func validateDraftFields(c Config) error {
+	normalizeConfigDomains(&c)
 	if c.Port < 1 || c.Port > 65535 || c.Port == 80 {
 		return errors.New("备份中的 HTTPS 端口无效")
 	}
 	if c.Domain != "" && !domain(c.Domain) {
 		return errors.New("备份中的域名无效")
 	}
+	if 1+len(c.ExtraDomains) > maxConfigDomains {
+		return fmt.Errorf("备份中域名数量超过上限（最多 %d 个）", maxConfigDomains)
+	}
+	seenDomains := map[string]bool{}
+	if c.Domain != "" {
+		seenDomains[c.Domain] = true
+	}
+	for _, ed := range c.ExtraDomains {
+		if !domain(ed.Domain) || seenDomains[ed.Domain] {
+			return errors.New("备份中的附加域名无效或重复")
+		}
+		seenDomains[ed.Domain] = true
+	}
+	allDomains := configDomains(c)
 	if c.Cert != "auto" && c.Cert != "file" {
 		return errors.New("备份中的证书类型无效")
 	}
@@ -508,12 +523,33 @@ func validateDraftFields(c Config) error {
 		}
 	case "reverse":
 		if c.Upstream != "" {
-			if e := validateUpstream(c.Upstream, c.Domain, c.Port); e != nil {
+			if e := validateUpstreamForDomains(c.Upstream, allDomains, c.Port); e != nil {
 				return e
 			}
 		}
 	default:
 		return errors.New("备份中的网站模式无效")
+	}
+	for _, ed := range c.ExtraDomains {
+		switch ed.Mode {
+		case "", "inherit":
+		case "template":
+			if !match("studio|journal", ed.Site) || len(ed.Title) > 200 || len(ed.Description) > 5000 {
+				return errors.New("备份中的附加域名模板内容无效")
+			}
+		case "zip":
+			if ed.Bundle != "" && !match("[a-f0-9]{48}", ed.Bundle) {
+				return errors.New("备份中的附加域名静态站点标识无效")
+			}
+		case "reverse":
+			if ed.Upstream != "" {
+				if e := validateUpstreamForDomains(ed.Upstream, allDomains, c.Port); e != nil {
+					return e
+				}
+			}
+		default:
+			return errors.New("备份中的附加域名网站模式无效")
+		}
 	}
 	seen := map[string]bool{}
 	ids := map[string]bool{}
@@ -558,7 +594,7 @@ func restoreBackup(r io.Reader) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	in.Config.Domain = strings.ToLower(strings.TrimSpace(in.Config.Domain))
+	normalizeConfigDomains(&in.Config)
 	for i := range in.Config.Accounts {
 		if in.Config.Accounts[i].ID == "" {
 			in.Config.Accounts[i].ID = token()[:16]
@@ -582,6 +618,12 @@ func restoreBackup(r io.Reader) (map[string]any, error) {
 	if in.Config.Mode == "zip" && !exists("public/"+in.Config.Bundle+"/index.html") {
 		notes = append(notes, "备份中的静态站点压缩包目录在本机不存在，请重新上传 ZIP 后再点「保存并应用」")
 		canApply = false
+	}
+	for _, ed := range in.Config.ExtraDomains {
+		if ed.Mode == "zip" && !exists("public/"+ed.Bundle+"/index.html") {
+			notes = append(notes, fmt.Sprintf("备份中域名 %s 的静态站点目录在本机不存在，请重新上传后再点「保存并应用」", ed.Domain))
+			canApply = false
+		}
 	}
 
 	if canApply {

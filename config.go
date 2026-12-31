@@ -42,13 +42,67 @@ func domain(d string) bool {
 	return len(d) <= 253 && match("([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?[.])+([a-z]{2,63}|xn--[a-z0-9-]{2,59})", d)
 }
 
+const maxConfigDomains = 10
+
+func normalizeConfigDomains(c *Config) {
+	c.Domain = strings.ToLower(strings.TrimSpace(c.Domain))
+	if len(c.ExtraDomains) == 0 {
+		c.ExtraDomains = nil
+		return
+	}
+	out := make([]DomainSite, 0, len(c.ExtraDomains))
+	for _, ed := range c.ExtraDomains {
+		ed.Domain = strings.ToLower(strings.TrimSpace(ed.Domain))
+		ed.Mode = strings.ToLower(strings.TrimSpace(ed.Mode))
+		if ed.Mode == "" {
+			ed.Mode = "inherit"
+		}
+		ed.Upstream = strings.TrimSpace(ed.Upstream)
+		ed.Site = strings.TrimSpace(ed.Site)
+		if ed.Mode == "template" && ed.Site == "" {
+			ed.Site = "studio"
+		}
+		ed.Bundle = strings.TrimSpace(ed.Bundle)
+		out = append(out, ed)
+	}
+	c.ExtraDomains = out
+}
+
+func configDomains(c Config) []string {
+	var out []string
+	seen := map[string]bool{}
+	if d := strings.ToLower(strings.TrimSpace(c.Domain)); d != "" {
+		seen[d] = true
+		out = append(out, d)
+	}
+	for _, ed := range c.ExtraDomains {
+		if d := strings.ToLower(strings.TrimSpace(ed.Domain)); d != "" && !seen[d] {
+			seen[d] = true
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
 func isLocalHost(host, proxyDomain string) bool {
+	if proxyDomain == "" {
+		return isLocalHostAny(host, nil)
+	}
+	return isLocalHostAny(host, []string{proxyDomain})
+}
+
+func isLocalHostAny(host string, proxyDomains []string) bool {
 	h := strings.ToLower(strings.Trim(host, "[]"))
 	if h == "" {
 		return true
 	}
-	if h == "localhost" || (proxyDomain != "" && strings.EqualFold(h, proxyDomain)) {
+	if h == "localhost" {
 		return true
+	}
+	for _, pd := range proxyDomains {
+		if pd != "" && strings.EqualFold(h, pd) {
+			return true
+		}
 	}
 	if ip := net.ParseIP(h); ip != nil {
 		if ip.IsLoopback() || ip.IsUnspecified() {
@@ -71,6 +125,13 @@ func isLocalHost(host, proxyDomain string) bool {
 }
 
 func validateUpstream(raw, proxyDomain string, proxyPort int) error {
+	if proxyDomain == "" {
+		return validateUpstreamForDomains(raw, nil, proxyPort)
+	}
+	return validateUpstreamForDomains(raw, []string{proxyDomain}, proxyPort)
+}
+
+func validateUpstreamForDomains(raw string, proxyDomains []string, proxyPort int) error {
 	if raw == "" || strings.ContainsAny(raw, " \t\r\n\x00{}#") {
 		return errors.New("请输入有效的后端地址，例如 http://127.0.0.1:8080 或 https://example.org")
 	}
@@ -95,7 +156,7 @@ func validateUpstream(raw, proxyDomain string, proxyPort int) error {
 	} else if !validPort(port, 1) {
 		return errors.New("后端端口无效")
 	}
-	if isLocalHost(host, proxyDomain) {
+	if isLocalHostAny(host, proxyDomains) {
 		if port == strconv.Itoa(proxyPort) {
 			return errors.New("后端地址不能回环到代理端口")
 		}
@@ -111,10 +172,24 @@ func validateUpstream(raw, proxyDomain string, proxyPort int) error {
 }
 
 func validate(c Config) error {
-	c.Domain = strings.ToLower(strings.TrimSpace(c.Domain))
+	normalizeConfigDomains(&c)
 	if !domain(c.Domain) || c.Port < 1 || c.Port > 65535 || c.Port == 80 {
 		return errors.New("请填写有效域名和 HTTPS 端口")
 	}
+	if 1+len(c.ExtraDomains) > maxConfigDomains {
+		return fmt.Errorf("最多支持配置 %d 个域名（1 个主域名 + %d 个附加域名）", maxConfigDomains, maxConfigDomains-1)
+	}
+	seenDomains := map[string]bool{c.Domain: true}
+	for _, ed := range c.ExtraDomains {
+		if !domain(ed.Domain) {
+			return fmt.Errorf("附加域名无效：%s", ed.Domain)
+		}
+		if seenDomains[ed.Domain] {
+			return fmt.Errorf("域名重复：%s", ed.Domain)
+		}
+		seenDomains[ed.Domain] = true
+	}
+	allDomains := configDomains(c)
 	if c.Cert == "auto" {
 		if c.Port != 443 {
 			return errors.New("独立端口请选择 DNS 或已有证书")
@@ -136,11 +211,30 @@ func validate(c Config) error {
 			return errors.New("请上传静态网站文件（HTML 文件或含 index.html 的 ZIP 压缩包）")
 		}
 	case "reverse":
-		if e := validateUpstream(c.Upstream, c.Domain, c.Port); e != nil {
+		if e := validateUpstreamForDomains(c.Upstream, allDomains, c.Port); e != nil {
 			return e
 		}
 	default:
 		return errors.New("网站模式无效")
+	}
+	for _, ed := range c.ExtraDomains {
+		switch ed.Mode {
+		case "", "inherit":
+		case "template":
+			if !match("studio|journal", ed.Site) || len(ed.Title) > 200 || len(ed.Description) > 5000 {
+				return fmt.Errorf("域名 %s 的模板内容无效", ed.Domain)
+			}
+		case "zip":
+			if !match("[a-f0-9]{48}", ed.Bundle) || !exists("public/"+ed.Bundle+"/index.html") {
+				return fmt.Errorf("请为域名 %s 上传静态网站文件（HTML 文件或含 index.html 的 ZIP 压缩包）", ed.Domain)
+			}
+		case "reverse":
+			if e := validateUpstreamForDomains(ed.Upstream, allDomains, c.Port); e != nil {
+				return fmt.Errorf("域名 %s：%w", ed.Domain, e)
+			}
+		default:
+			return fmt.Errorf("域名 %s 的网站模式无效", ed.Domain)
+		}
 	}
 	seen := map[string]bool{}
 	ids := map[string]bool{}
@@ -167,15 +261,38 @@ func validate(c Config) error {
 	return nil
 }
 
+func renderSiteHandler(b *bytes.Buffer, indent, mode, upstream, siteID string, allDomains []string) {
+	if mode == "reverse" {
+		u, _ := url.Parse(upstream)
+		if u != nil && !isLocalHostAny(u.Hostname(), allDomains) {
+			fmt.Fprintf(b, "%sreverse_proxy %s {\n%s header_up Host {upstream_hostport}\n%s}\n", indent, upstream, indent, indent)
+		} else {
+			fmt.Fprintf(b, "%sreverse_proxy %s\n", indent, upstream)
+		}
+		return
+	}
+	fmt.Fprintf(b, "%sroot * /var/lib/navie/public/%s\n%sfile_server\n", indent, siteID, indent)
+}
+
 func render(c Config, site string) []byte {
-	c.Domain = strings.ToLower(strings.TrimSpace(c.Domain))
+	return renderWithSites(c, site, nil)
+}
+
+func renderWithSites(c Config, site string, extraSites map[string]string) []byte {
+	normalizeConfigDomains(&c)
+	allDomains := configDomains(c)
 	protos := "h1 h2"
 	if c.QUIC {
 		protos = "h1 h2 h3"
 	}
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "{\n admin unix//run/navie-core/admin.sock\n auto_https disable_redirects\n acme_ca https://acme-v02.api.letsencrypt.org/directory\n servers :%d {\n  protocols %s\n }\n}\n", c.Port, protos)
-	fmt.Fprintf(&b, ":%d, %s:%d {\n", c.Port, c.Domain, c.Port)
+	addrs := make([]string, 0, len(allDomains)+1)
+	addrs = append(addrs, fmt.Sprintf(":%d", c.Port))
+	for _, d := range allDomains {
+		addrs = append(addrs, fmt.Sprintf("%s:%d", d, c.Port))
+	}
+	fmt.Fprintf(&b, "%s {\n", strings.Join(addrs, ", "))
 	if c.Cert == "file" {
 		fmt.Fprintf(&b, " tls %s %s\n", c.Chain, c.Key)
 	}
@@ -189,15 +306,31 @@ func render(c Config, site string) []byte {
 	if len(lines) > 0 {
 		fmt.Fprintf(&b, "  forward_proxy {\n%s\n   hide_ip\n   hide_via\n   probe_resistance\n  }\n", strings.Join(lines, "\n"))
 	}
-	if c.Mode == "reverse" {
-		u, _ := url.Parse(c.Upstream)
-		if u != nil && !isLocalHost(u.Hostname(), c.Domain) {
-			fmt.Fprintf(&b, "  reverse_proxy %s {\n   header_up Host {upstream_hostport}\n  }\n", c.Upstream)
-		} else {
-			fmt.Fprintln(&b, "  reverse_proxy "+c.Upstream)
+	hasCustomExtra := false
+	for _, ed := range c.ExtraDomains {
+		if ed.Mode != "" && ed.Mode != "inherit" {
+			hasCustomExtra = true
+			break
 		}
+	}
+	if !hasCustomExtra {
+		renderSiteHandler(&b, "  ", c.Mode, c.Upstream, site, allDomains)
 	} else {
-		fmt.Fprintln(&b, "  root * /var/lib/navie/public/"+site+"\n  file_server")
+		for i, ed := range c.ExtraDomains {
+			if ed.Mode == "" || ed.Mode == "inherit" {
+				continue
+			}
+			siteID := ed.Bundle
+			if ed.Mode == "template" {
+				siteID = extraSites[ed.Domain]
+			}
+			fmt.Fprintf(&b, "  @site_%d host %s\n  handle @site_%d {\n", i, ed.Domain, i)
+			renderSiteHandler(&b, "   ", ed.Mode, ed.Upstream, siteID, allDomains)
+			fmt.Fprintln(&b, "  }")
+		}
+		fmt.Fprintln(&b, "  handle {")
+		renderSiteHandler(&b, "   ", c.Mode, c.Upstream, site, allDomains)
+		fmt.Fprintln(&b, "  }")
 	}
 	fmt.Fprintln(&b, " }\n}")
 	return b.Bytes()
@@ -386,6 +519,10 @@ func udpPorts() map[int]bool {
 }
 
 func probeTLSConfig(c Config) *tls.Config {
+	return probeTLSConfigForHost(c, c.Domain)
+}
+
+func probeTLSConfigForHost(c Config, host string) *tls.Config {
 	pool, err := x509.SystemCertPool()
 	if err != nil || pool == nil {
 		pool = x509.NewCertPool()
@@ -395,26 +532,43 @@ func probeTLSConfig(c Config) *tls.Config {
 			pool.AppendCertsFromPEM(pemData)
 		}
 	}
-	return &tls.Config{ServerName: c.Domain, RootCAs: pool}
+	return &tls.Config{ServerName: host, RootCAs: pool}
 }
 
-func probeSite(c Config) error {
+func probeHost(c Config, host, mode string) error {
 	addr := fmt.Sprintf("127.0.0.1:%d", c.Port)
 	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp", addr)
 	}
-	tr := &http.Transport{DialContext: dial, TLSClientConfig: probeTLSConfig(c), DisableKeepAlives: true}
+	tr := &http.Transport{DialContext: dial, TLSClientConfig: probeTLSConfigForHost(c, host), DisableKeepAlives: true}
 	client := http.Client{Transport: tr, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	res, e := client.Get(fmt.Sprintf("https://%s:%d/", c.Domain, c.Port))
+	res, e := client.Get(fmt.Sprintf("https://%s:%d/", host, c.Port))
 	if e != nil {
 		return e
 	}
 	res.Body.Close()
 	if res.StatusCode >= 500 {
-		if c.Mode == "reverse" {
-			return fmt.Errorf("反代后端返回 HTTP %d，请检查后端地址", res.StatusCode)
+		if mode == "reverse" {
+			return fmt.Errorf("域名 %s 反代后端返回 HTTP %d，请检查后端地址", host, res.StatusCode)
 		}
-		return fmt.Errorf("网站 HTTP %d", res.StatusCode)
+		return fmt.Errorf("域名 %s 网站 HTTP %d", host, res.StatusCode)
+	}
+	return nil
+}
+
+func probeSite(c Config) error {
+	normalizeConfigDomains(&c)
+	if err := probeHost(c, c.Domain, c.Mode); err != nil {
+		return err
+	}
+	for _, ed := range c.ExtraDomains {
+		m := ed.Mode
+		if m == "" || m == "inherit" {
+			m = c.Mode
+		}
+		if err := probeHost(c, ed.Domain, m); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -462,7 +616,7 @@ const conf = "core/Caddyfile"
 func apply(c Config) (string, error) { return applyWithPath(c, nil) }
 
 func applyWithPath(c Config, nextPath *string) (string, error) {
-	c.Domain = strings.ToLower(strings.TrimSpace(c.Domain))
+	normalizeConfigDomains(&c)
 	if e := validate(c); e != nil {
 		return "", e
 	}
@@ -491,7 +645,21 @@ func applyWithPath(c Config, nextPath *string) (string, error) {
 			return "", e
 		}
 	}
-	next := render(c, site)
+	extraSites := map[string]string{}
+	keepPublic := []string{site, c.Bundle}
+	for _, ed := range c.ExtraDomains {
+		if ed.Mode == "template" {
+			id, e := publishSite(ed.Site, ed.Title, ed.Description)
+			if e != nil {
+				return "", e
+			}
+			extraSites[ed.Domain] = id
+			keepPublic = append(keepPublic, id)
+		} else if ed.Mode == "zip" && ed.Bundle != "" {
+			keepPublic = append(keepPublic, ed.Bundle)
+		}
+	}
+	next := renderWithSites(c, site, extraSites)
 	lease, err := tryFileLease("core/.apply-lock")
 	if err != nil {
 		return "", err
@@ -546,7 +714,7 @@ func applyWithPath(c Config, nextPath *string) (string, error) {
 		e = commitConfig(d, nextPath)
 	}
 	if e == nil {
-		gcPublic(site, c.Bundle)
+		gcPublic(keepPublic...)
 		gcCerts(c)
 		return warn, nil
 	}
@@ -625,6 +793,48 @@ func withSyncLock(fn func() error) error {
 	}
 }
 
+func extractSiteIDs(caddyfile []byte) (primarySite string, extraSites map[string]string) {
+	extraSites = map[string]string{}
+	matcherHost := map[string]string{}
+	reMatcher := regexp.MustCompile(`^(@site_\d+)\s+host\s+(\S+)$`)
+	reHandle := regexp.MustCompile(`^handle\s+(@site_\d+)\s*\{$`)
+	reRoot := regexp.MustCompile(`/public/([a-f0-9]{48})`)
+
+	currentHost := ""
+	inDefaultHandle := false
+	sc := bufio.NewScanner(bytes.NewReader(caddyfile))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if m := reMatcher.FindStringSubmatch(line); m != nil {
+			matcherHost[m[1]] = strings.ToLower(m[2])
+			continue
+		}
+		if m := reHandle.FindStringSubmatch(line); m != nil {
+			currentHost = matcherHost[m[1]]
+			inDefaultHandle = false
+			continue
+		}
+		if line == "handle {" {
+			currentHost = ""
+			inDefaultHandle = true
+			continue
+		}
+		if line == "}" {
+			currentHost = ""
+			inDefaultHandle = false
+			continue
+		}
+		if m := reRoot.FindStringSubmatch(line); m != nil {
+			if currentHost != "" {
+				extraSites[currentHost] = m[1]
+			} else if inDefaultHandle || primarySite == "" {
+				primarySite = m[1]
+			}
+		}
+	}
+	return primarySite, extraSites
+}
+
 // syncCoreCaddyfileLocked updates core/Caddyfile to match active accounts in panel.db.
 // Caller MUST hold core/.sync-lease (withSyncLock).
 func syncCoreCaddyfileLocked(fullCheck, markReload bool) (changed bool, prev []byte, err error) {
@@ -647,22 +857,23 @@ func syncCoreCaddyfileLocked(fullCheck, markReload bool) (changed bool, prev []b
 	if cfgErr != nil {
 		return false, nil, cfgErr
 	}
+	normalizeConfigDomains(&c)
 	// Only rewrite when the set of active basic_auth credentials actually changed.
 	// This prevents version-upgrade Caddyfile formatting differences from triggering
 	// unrequested rewrites/reloads when no account has expired.
 	if !fullCheck && slices.Equal(extractBasicAuth(data), activeBasicAuth(c)) {
 		return false, nil, nil
 	}
-	c.Domain = strings.ToLower(strings.TrimSpace(c.Domain))
 	if !domain(c.Domain) || c.Port < 1 || c.Port > 65535 || c.Port == 80 {
 		return false, nil, errors.New("配置中的域名或端口无效，已阻止更新核心配置")
 	}
+	allDomains := configDomains(c)
+	existingPrimary, existingExtras := extractSiteIDs(data)
 	site := c.Bundle
 	switch c.Mode {
 	case "template":
-		re := regexp.MustCompile("/public/([a-f0-9]{48})")
-		if m := re.FindSubmatch(data); m != nil && ((!fullCheck && (exists("public/"+string(m[1])+"/index.html") || !exists("public"))) || templateMatches(string(m[1]), c)) {
-			site = string(m[1])
+		if existingPrimary != "" && ((!fullCheck && (exists("public/"+existingPrimary+"/index.html") || !exists("public"))) || templateMatches(existingPrimary, c)) {
+			site = existingPrimary
 		} else {
 			var pubErr error
 			site, pubErr = publish(c)
@@ -675,13 +886,43 @@ func syncCoreCaddyfileLocked(fullCheck, markReload bool) (changed bool, prev []b
 			return false, nil, errors.New("静态站点目录无效，已阻止更新核心配置")
 		}
 	case "reverse":
-		if upErr := validateUpstream(c.Upstream, c.Domain, c.Port); upErr != nil {
+		if upErr := validateUpstreamForDomains(c.Upstream, allDomains, c.Port); upErr != nil {
 			return false, nil, upErr
 		}
 	default:
 		return false, nil, errors.New("网站模式无效，已阻止更新核心配置")
 	}
-	fresh := render(c, site)
+	extraSites := map[string]string{}
+	for _, ed := range c.ExtraDomains {
+		if !domain(ed.Domain) {
+			return false, nil, fmt.Errorf("配置中的附加域名无效：%s", ed.Domain)
+		}
+		switch ed.Mode {
+		case "", "inherit":
+		case "template":
+			exID := existingExtras[ed.Domain]
+			if exID != "" && ((!fullCheck && (exists("public/"+exID+"/index.html") || !exists("public"))) || templateSiteMatches(exID, ed.Site, ed.Title, ed.Description)) {
+				extraSites[ed.Domain] = exID
+			} else {
+				id, pubErr := publishSite(ed.Site, ed.Title, ed.Description)
+				if pubErr != nil {
+					return false, nil, fmt.Errorf("重建域名 %s 模板站点失败：%w", ed.Domain, pubErr)
+				}
+				extraSites[ed.Domain] = id
+			}
+		case "zip":
+			if !match("[a-f0-9]{48}", ed.Bundle) || !exists("public/"+ed.Bundle+"/index.html") {
+				return false, nil, fmt.Errorf("域名 %s 静态站点目录无效，已阻止更新核心配置", ed.Domain)
+			}
+		case "reverse":
+			if upErr := validateUpstreamForDomains(ed.Upstream, allDomains, c.Port); upErr != nil {
+				return false, nil, fmt.Errorf("域名 %s：%w", ed.Domain, upErr)
+			}
+		default:
+			return false, nil, fmt.Errorf("域名 %s 网站模式无效，已阻止更新核心配置", ed.Domain)
+		}
+	}
+	fresh := renderWithSites(c, site, extraSites)
 	if bytes.Equal(fresh, data) {
 		return false, nil, nil
 	}

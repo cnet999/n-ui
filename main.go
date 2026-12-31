@@ -257,8 +257,19 @@ type Account struct {
 	Enabled                 bool
 }
 
+type DomainSite struct {
+	Domain      string `json:"Domain"`
+	Mode        string `json:"Mode,omitempty"`
+	Upstream    string `json:"Upstream,omitempty"`
+	Site        string `json:"Site,omitempty"`
+	Title       string `json:"Title,omitempty"`
+	Description string `json:"Description,omitempty"`
+	Bundle      string `json:"Bundle,omitempty"`
+}
+
 type Config struct {
 	Domain, Mode, Upstream, Site, Title, Description, Bundle, Cert, Chain, Key string
+	ExtraDomains                                                               []DomainSite `json:"ExtraDomains,omitempty"`
 	Port                                                                       int
 	QUIC                                                                       bool
 	Accounts                                                                   []Account
@@ -1350,6 +1361,7 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 		if err != nil {
 			return nil, err
 		}
+		normalizeConfigDomains(&c)
 		format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
 		if format == "" {
 			format = "generic"
@@ -1367,6 +1379,24 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 		if proto == "quic" && !c.QUIC {
 			return nil, errors.New("当前未开启 HTTP/3 (QUIC)，请先在代理入口启用并保存")
 		}
+		domains := configDomains(c)
+		selectedHost := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("host")))
+		if selectedHost == "" {
+			if len(domains) > 0 {
+				selectedHost = domains[0]
+			}
+		} else {
+			foundHost := false
+			for _, d := range domains {
+				if d == selectedHost {
+					foundHost = true
+					break
+				}
+			}
+			if !foundHost {
+				return nil, errors.New("所选域名不在当前配置中")
+			}
+		}
 		for _, a := range c.Accounts {
 			if a.Name == r.URL.Query().Get("name") && active(a) {
 				label := a.Remark
@@ -1375,10 +1405,12 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 				}
 				if format == "singbox" {
 					includeTUN := strings.TrimSpace(r.URL.Query().Get("tun")) != "0"
-					doc := buildSingboxConfig(c, a, proto, includeTUN)
+					doc := buildSingboxConfig(c, a, selectedHost, proto, includeTUN)
 					res := map[string]any{
 						"format":  "singbox",
 						"proto":   proto,
+						"host":    selectedHost,
+						"domains": domains,
 						"quic":    c.QUIC,
 						"tun":     includeTUN,
 						"singbox": doc,
@@ -1398,6 +1430,9 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 					}
 					remoteURL := origin + subPath + ".json"
 					q := url.Values{}
+					if selectedHost != "" && selectedHost != c.Domain {
+						q.Set("host", selectedHost)
+					}
 					if proto == "quic" {
 						q.Set("proto", "quic")
 					}
@@ -1418,17 +1453,19 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 					}
 					return res, nil
 				}
-				proxyURL := fmt.Sprintf("%s://%s:%s@%s:%d", proto, a.Name, a.Password, c.Domain, c.Port)
-				uri := fmt.Sprintf("naive+%s://%s:%s@%s:%d?padding=true#%s", proto, a.Name, a.Password, c.Domain, c.Port, url.PathEscape(label))
+				proxyURL := fmt.Sprintf("%s://%s:%s@%s:%d", proto, a.Name, a.Password, selectedHost, c.Port)
+				uri := fmt.Sprintf("naive+%s://%s:%s@%s:%d?padding=true#%s", proto, a.Name, a.Password, selectedHost, c.Port, url.PathEscape(label))
 				qr, qrErr := encodeQR(uri)
 				res := map[string]any{
-					"format": "generic",
-					"listen": "socks://127.0.0.1:1080",
-					"proxy":  proxyURL,
-					"uri":    uri,
-					"qr":     qr,
-					"proto":  proto,
-					"quic":   c.QUIC,
+					"format":  "generic",
+					"host":    selectedHost,
+					"domains": domains,
+					"listen":  "socks://127.0.0.1:1080",
+					"proxy":   proxyURL,
+					"uri":     uri,
+					"qr":      qr,
+					"proto":   proto,
+					"quic":    c.QUIC,
 				}
 				if qrErr != nil {
 					res["qrError"] = qrErr.Error()
