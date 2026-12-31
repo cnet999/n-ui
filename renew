@@ -15,6 +15,7 @@ if [ "${1:-}" = cron ]; then
   fi
   exit "$status"
 fi
+chmod 0640 /var/lib/navie/certs/dns-*/*.pem 2>/dev/null || true
 if systemctl is-active --quiet navie-core.service; then
   sudo -n /usr/bin/systemctl reload navie-core.service
 fi

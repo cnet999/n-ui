@@ -21,6 +21,7 @@ assert.equal(execFileSync(bin, ['compare-version', 'v1.6.0', 'v1.5.0']).toString
 assert.equal(execFileSync(bin, ['compare-version', 'v1.6.0', 'v1.6.0']).toString().trim(), 'same')
 assert.equal(execFileSync(bin, ['compare-version', 'v1.6.0', 'v1.7.0']).toString().trim(), 'upgrade')
 assert.equal(execFileSync(bin, ['compare-version', 'v1.9.0', 'v1.10.0']).toString().trim(), 'upgrade')
+assert.equal(execFileSync(bin, ['compare-version', 'v1.10.0', 'v1.11.0']).toString().trim(), 'upgrade')
 // Verify `panel sync-core` fails closed when Caddyfile exists without panel.db (and never creates an empty DB).
 const orphanDir = mkdtempSync(resolve(tmpdir(), 'navie-sync-orphan-'))
 try {
@@ -76,8 +77,8 @@ try {
   await page.getByLabel('管理员密码').fill(pwd)
   await click('登录')
   await page.locator('.hero').waitFor()
-  await page.locator('.line', { hasText: '面板版本' }).getByText('1.10.0').waitFor()
-  await page.locator('aside .brand-ver').getByText('v1.10.0').waitFor()
+  await page.locator('.line', { hasText: '面板版本' }).getByText('1.11.0').waitFor()
+  await page.locator('aside .brand-ver').getByText('v1.11.0').waitFor()
   await page.locator('.line', { hasText: '管理员账号' }).getByText(initUser).waitFor()
   await page.locator('.line', { hasText: 'UDP 端口 (QUIC)' }).waitFor()
 
@@ -204,13 +205,20 @@ try {
   await click('代理与账号')
   assert.equal(await page.getByLabel('用户名').inputValue(), 'alice')
 
-  // Verify BOTH Windows Ctrl+S and macOS Meta+S dispatch proxy apply() when on Proxy & Accounts page.
+  // Verify BOTH Windows Ctrl+S and macOS Meta+S dispatch proxy apply() when on Proxy & Accounts page,
+  // and auto-commit a typed-but-unadded extra domain + show immediate duplicate primary domain warning.
+  await page.getByPlaceholder('node2.example.org').fill('node2.example.org')
   page.on('dialog', d => d.accept())
   applyRequests = 0
   await page.getByPlaceholder('site.example.com').focus()
   await page.keyboard.press('Control+s')
   await page.getByText('请先在核心管理中安装 Linux 核心').waitFor()
   assert.equal(applyRequests, 1, 'Ctrl+S on proxy page should dispatch /api/apply')
+  await page.locator('.domain-chip', { hasText: 'node2.example.org' }).waitFor()
+
+  await page.getByPlaceholder('site.example.com').fill('node2.example.org')
+  await page.getByText('主服务域名与附加域名 node2.example.org 重复，请修改或移除重复项').waitFor()
+  await page.getByPlaceholder('site.example.com').fill('Example.ORG')
 
   await page.evaluate(() => {
     document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 's', metaKey: true, bubbles: true, cancelable: true }))

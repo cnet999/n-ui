@@ -72,6 +72,7 @@ type DomainSite = {
 };
 
 type ExportData = {
+  accountId?: string;
   accountName: string;
   format: "generic" | "singbox";
   host?: string;
@@ -294,9 +295,17 @@ const dirty = computed(
   () =>
     state.value &&
     (!!state.value.draft ||
+      !!extraDomainInput.value.trim() ||
       JSON.stringify(c.value) !== editorBaseline.value ||
       c.value.Accounts?.some((a: User) => !a.ID)),
 );
+
+watch(dirty, (isDirty) => {
+  if (isDirty) {
+    exportBox.value = null;
+    subscription.value = null;
+  }
+});
 
 const active = (a: User) =>
   a.Enabled && (!a.Expires || Date.parse(a.Expires) > Date.now());
@@ -446,6 +455,18 @@ const canSubmitCredentials = computed(() => {
   return true;
 });
 
+const duplicateExtraDomain = computed<string>(() => {
+  const primary = (c.value?.Domain || "").trim().toLowerCase();
+  if (!primary) return "";
+  const extras: DomainSite[] = Array.isArray(c.value?.ExtraDomains)
+    ? c.value.ExtraDomains
+    : [];
+  const hit = extras.find(
+    (ed) => (ed?.Domain || "").trim().toLowerCase() === primary,
+  );
+  return hit ? primary : "";
+});
+
 const allDomains = computed<string[]>(() => {
   const out: string[] = [];
   const seen = new Set<string>();
@@ -521,6 +542,12 @@ function addExtraDomain() {
   extraDomainInput.value = "";
 }
 
+function flushPendingExtraDomain(): boolean {
+  if (!extraDomainInput.value.trim()) return true;
+  addExtraDomain();
+  return !extraDomainInput.value.trim();
+}
+
 function removeExtraDomain(idx: number) {
   if (!Array.isArray(c.value.ExtraDomains)) return;
   const removed = c.value.ExtraDomains[idx];
@@ -584,6 +611,104 @@ async function job(label: string, fn: () => Promise<any>, msg = "") {
   }
 }
 
+const consumedDnsTasks = new Set<string>();
+const DNS_TASK_STORAGE_KEY = "nui-consumed-dns-task";
+
+function isDnsTaskConsumed(id: string): boolean {
+  if (!id) return true;
+  if (consumedDnsTasks.has(id)) return true;
+  try {
+    return sessionStorage.getItem(DNS_TASK_STORAGE_KEY) === id;
+  } catch {
+    return false;
+  }
+}
+
+function markDnsTaskConsumed(id: string) {
+  if (!id) return;
+  consumedDnsTasks.add(id);
+  try {
+    sessionStorage.setItem(DNS_TASK_STORAGE_KEY, id);
+  } catch {}
+}
+
+function applyCompletedDnsTask(
+  t: TaskStatus | null,
+  fromPoll = false,
+): boolean {
+  if (
+    !t ||
+    t.op !== "dns" ||
+    t.running ||
+    !t.done ||
+    t.error ||
+    !t.result?.Chain ||
+    !t.result?.Key
+  ) {
+    return false;
+  }
+  if (
+    c.value?.Cert === "file" &&
+    c.value?.Chain === t.result.Chain &&
+    c.value?.Key === t.result.Key
+  ) {
+    markDnsTaskConsumed(t.id);
+    return false;
+  }
+  if (!fromPoll && isDnsTaskConsumed(t.id)) {
+    return false;
+  }
+  const resDom = String(t.result.Domain || "")
+    .trim()
+    .toLowerCase();
+  const curDom = String(c.value?.Domain || "")
+    .trim()
+    .toLowerCase();
+  if (resDom && curDom && curDom !== resDom) {
+    return false;
+  }
+  if (resDom && !curDom) {
+    c.value.Domain = resDom;
+  }
+  if (Array.isArray(t.result.Domains) && t.result.Domains.length > 1) {
+    if (!Array.isArray(c.value.ExtraDomains)) c.value.ExtraDomains = [];
+    for (const rawD of t.result.Domains.slice(1)) {
+      const d = String(rawD || "")
+        .trim()
+        .toLowerCase();
+      if (
+        d &&
+        d !== String(c.value.Domain || "").trim().toLowerCase() &&
+        !c.value.ExtraDomains.some(
+          (x: DomainSite) =>
+            String(x.Domain || "")
+              .trim()
+              .toLowerCase() === d,
+        )
+      ) {
+        c.value.ExtraDomains.push({
+          Domain: d,
+          Mode: "inherit",
+          Site: "studio",
+          Title: "林间工作室",
+          Description: "记录城市、自然与日常生活。",
+          Upstream: "",
+          Bundle: "",
+        });
+      }
+    }
+  }
+  c.value.Chain = t.result.Chain;
+  c.value.Key = t.result.Key;
+  c.value.Cert = "file";
+  markDnsTaskConsumed(t.id);
+  if (fromPoll) {
+    keys.value = {};
+  }
+  setFeedback("证书已签发就绪，请点击「保存并应用」", false);
+  return true;
+}
+
 function schedulePoll(watchedId: string) {
   stopPoll();
   pollTimer = setTimeout(async () => {
@@ -602,11 +727,7 @@ function schedulePoll(watchedId: string) {
         return;
       }
       if (t.op === "dns" && t.result) {
-        c.value.Chain = t.result.Chain;
-        c.value.Key = t.result.Key;
-        c.value.Cert = "file";
-        keys.value = {};
-        setFeedback("证书已签发就绪，请点击「保存并应用」", false);
+        applyCompletedDnsTask(t, true);
       } else if (t.op === "install") {
         await syncMeta();
         setFeedback("核心已安装", false);
@@ -671,6 +792,11 @@ async function load(resetAll = false) {
     nextPwd.value = "";
     confirmPwd.value = "";
     credPwdShown.value = false;
+    extraDomainInput.value = "";
+    exportBox.value = null;
+    if (task.value?.op === "dns" && task.value.done) {
+      markDnsTaskConsumed(task.value.id);
+    }
   }
   const src = state.value.draft || state.value.config;
   editorRevision.value = state.value.revision;
@@ -689,6 +815,9 @@ async function load(resetAll = false) {
     siteTarget.value = "primary";
   }
   editorBaseline.value = JSON.stringify(c.value);
+  if (!resetAll) {
+    applyCompletedDnsTask(task.value, false);
+  }
   if (page.value === 5) {
     await loadAudit();
   }
@@ -961,6 +1090,7 @@ function restoreFromBackup() {
 }
 
 function apply() {
+  if (!flushPendingExtraDomain()) return;
   const port = Number(c.value.Port);
   if (!Number.isInteger(port) || port < 1 || port > 65535 || port === 80) {
     setFeedback("请输入 1–65535 之间且不为 80 的有效 HTTPS 端口", true);
@@ -968,6 +1098,13 @@ function apply() {
   }
   c.value.Port = port;
   c.value.Domain = (c.value.Domain || "").trim().toLowerCase();
+  if (duplicateExtraDomain.value) {
+    setFeedback(
+      `主服务域名与附加域名 ${duplicateExtraDomain.value} 重复，请修改或移除重复项`,
+      true,
+    );
+    return;
+  }
   if (
     c.value.Port === 443 &&
     !state.value.running &&
@@ -1119,7 +1256,8 @@ function finishSubscription(a: User, rawOrigin: string, rotate: boolean) {
     if (
       rotate &&
       exportBox.value?.format === "singbox" &&
-      exportBox.value.accountName === a.Name
+      (exportBox.value.accountId === a.ID ||
+        exportBox.value.accountName === a.Name)
     ) {
       exportBox.value = null;
     }
@@ -1136,7 +1274,9 @@ function openExport(
   format: "generic" | "singbox" = "generic",
   opts?: { tun?: boolean; origin?: string; host?: string },
 ) {
-  const sameBox = exportBox.value?.accountName === a.Name;
+  const sameBox = a.ID
+    ? exportBox.value?.accountId === a.ID
+    : exportBox.value?.accountName === a.Name;
   const tun = opts?.tun ?? (sameBox ? exportBox.value?.tun !== false : true);
   const host = opts?.host ?? (sameBox ? exportBox.value?.host || "" : "");
   const resolvedOrigin =
@@ -1158,6 +1298,7 @@ function openExport(
     }
     const data = await api("export?" + params.toString());
     exportBox.value = {
+      accountId: a.ID,
       accountName: a.Name,
       format,
       tun,
@@ -1267,6 +1408,14 @@ function zip(e: Event, target?: DomainSite | null) {
 }
 
 function requestCert(dns: boolean) {
+  if (!flushPendingExtraDomain()) return;
+  if (duplicateExtraDomain.value) {
+    setFeedback(
+      `主服务域名与附加域名 ${duplicateExtraDomain.value} 重复，请先修改或移除重复项`,
+      true,
+    );
+    return;
+  }
   job(
     dns ? "提交 DNS 签发" : "证书校验中",
     async () => {
@@ -1963,8 +2112,13 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
               <label
                 >主服务域名<input
                   v-model.trim="c.Domain"
+                  :class="{ 'is-invalid': !!duplicateExtraDomain }"
                   placeholder="site.example.com"
-              /></label>
+                />
+                <span v-if="duplicateExtraDomain" class="field-msg bad"
+                  >主服务域名与附加域名 {{ duplicateExtraDomain }} 重复，请修改或移除重复项</span
+                >
+              </label>
               <label
                 >HTTPS 端口<input
                   type="number"
@@ -2265,7 +2419,13 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
 
                 <!-- Inline Share & QR Drawer -->
                 <div
-                  v-if="exportBox && exportBox.accountName === a.Name"
+                  v-if="
+                    exportBox &&
+                    !dirty &&
+                    (a.ID
+                      ? exportBox.accountId === a.ID
+                      : exportBox.accountName === a.Name)
+                  "
                   class="inset-panel"
                 >
                   <div class="line">

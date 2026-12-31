@@ -21,8 +21,9 @@ import (
 )
 
 type totpState struct {
-	Secret  string `json:"secret"`
-	Enabled bool   `json:"enabled"`
+	Secret   string `json:"secret"`
+	Enabled  bool   `json:"enabled"`
+	LastStep int64  `json:"lastStep,omitempty"`
 }
 
 type AuditEntry struct {
@@ -101,6 +102,18 @@ func loadPanelPath() error {
 }
 
 func getPanelPath() string {
+	if db != nil {
+		if raw, err := get("panel_path"); err == nil {
+			norm, nErr := normalizePanelPath(raw)
+			if nErr != nil {
+				norm = ""
+			}
+			pathMu.Lock()
+			cachedPath = norm
+			pathMu.Unlock()
+			return norm
+		}
+	}
 	pathMu.RLock()
 	p := cachedPath
 	pathMu.RUnlock()
@@ -176,19 +189,25 @@ func totpCodeAt(secret string, step int64) (string, error) {
 	return fmt.Sprintf("%06d", bin%1000000), nil
 }
 
-func verifyTOTP(secret, code string, now time.Time) bool {
+func matchTOTPStep(secret, code string, now time.Time) (int64, bool) {
 	code = strings.TrimSpace(code)
 	if !match("[0-9]{6}", code) {
-		return false
+		return 0, false
 	}
 	step := now.Unix() / 30
 	for delta := int64(-1); delta <= 1; delta++ {
-		want, err := totpCodeAt(secret, step+delta)
+		cand := step + delta
+		want, err := totpCodeAt(secret, cand)
 		if err == nil && subtle.ConstantTimeCompare([]byte(want), []byte(code)) == 1 {
-			return true
+			return cand, true
 		}
 	}
-	return false
+	return 0, false
+}
+
+func verifyTOTP(secret, code string, now time.Time) bool {
+	_, ok := matchTOTPStep(secret, code, now)
+	return ok
 }
 
 func totpURI(account, secret string) string {
@@ -272,6 +291,10 @@ func enableTOTP(w http.ResponseWriter, r *http.Request, sid, code string) error 
 	if sid == "" {
 		return errors.New("会话无效，请重新登录")
 	}
+	rlKey := "totp-en:" + sid
+	if err := checkSecAttempt(rlKey); err != nil {
+		return err
+	}
 	now := time.Now()
 	pendingMu.Lock()
 	entry, ok := pendingTOTPs[sid]
@@ -284,6 +307,7 @@ func enableTOTP(w http.ResponseWriter, r *http.Request, sid, code string) error 
 		return errors.New("两步验证绑定已过期，请重新生成二维码")
 	}
 	if !verifyTOTP(entry.secret, code, now) {
+		recordSecFailure(rlKey)
 		return errors.New("6 位动态验证码不正确")
 	}
 	if hook := beforeTOTPCommit; hook != nil {
@@ -350,6 +374,7 @@ func enableTOTP(w http.ResponseWriter, r *http.Request, sid, code string) error 
 	// Rotate the activating browser's session and immediately revoke all other pre-2FA sessions.
 	auth.Lock()
 	clear(sessions)
+	delete(secAttempts, rlKey)
 	issueSession(w, r, nextVer)
 	auth.Unlock()
 
@@ -358,18 +383,30 @@ func enableTOTP(w http.ResponseWriter, r *http.Request, sid, code string) error 
 	return nil
 }
 
-func disableTOTP(password, code string) error {
+func disableTOTP(r *http.Request, password, code string) error {
+	rlKey := "totp-dis:" + rateLimitKey(clientKey(r))
+	if err := checkSecAttempt(rlKey); err != nil {
+		return err
+	}
 	snap, err := readAdminSnapshot()
 	if err != nil {
 		return errors.New("读取管理员凭据失败")
 	}
-	if snap.hash == "" || bcrypt.CompareHashAndPassword([]byte(snap.hash), []byte(password)) != nil {
+	releaseBcrypt, slotErr := acquireBcryptSlot(r)
+	if slotErr != nil {
+		return slotErr
+	}
+	pwErr := bcrypt.CompareHashAndPassword([]byte(snap.hash), []byte(password))
+	releaseBcrypt()
+	if snap.hash == "" || pwErr != nil {
+		recordSecFailure(rlKey)
 		return errors.New("当前口令错误")
 	}
 	if !snap.totpEnabled {
 		return errors.New("尚未启用两步验证")
 	}
 	if !verifyTOTP(snap.totpSecret, code, time.Now()) {
+		recordSecFailure(rlKey)
 		return errors.New("6 位动态验证码不正确")
 	}
 
@@ -417,6 +454,7 @@ func disableTOTP(password, code string) error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	clearSecAttempts(rlKey)
 	clearPendingTOTPs("")
 	return nil
 }

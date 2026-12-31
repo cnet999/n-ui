@@ -160,12 +160,12 @@ case "${1:-help}" in
       DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}"
     fi
     if [[ ! -x $home/.acme.sh/acme.sh ]]; then
-      as_panel bash -ec 'umask 077; tmp=$(mktemp -d); trap '\''rm -rf -- "$tmp"'\'' EXIT; cd "$tmp"; curl -fsSL https://github.com/acmesh-official/acme.sh/archive/refs/tags/3.1.8.tar.gz -o acme.tar.gz; tar -xzf acme.tar.gz; cd acme.sh-3.1.8; ./acme.sh --install --nocron --no-profile --home "$HOME/.acme.sh"'
+      as_panel bash -ec 'umask 077; tmp=$(mktemp -d); trap '\''rm -rf -- "$tmp"'\'' EXIT; cd "$tmp"; curl --proto '\''=https'\'' --proto-redir '\''=https'\'' -fLsS --retry 3 --connect-timeout 20 --max-time 300 https://github.com/acmesh-official/acme.sh/archive/refs/tags/3.1.8.tar.gz -o acme.tar.gz; printf '\''86aaff8ad8b4fd1c93a3fd376d2f7a90640d904fd84ccb28fdb60bdd72a1a3a7  acme.tar.gz\n'\'' | sha256sum -c -; tar -xzf acme.tar.gz; cd acme.sh-3.1.8; ./acme.sh --install --nocron --no-profile --home "$HOME/.acme.sh"'
     fi
     systemctl restart navie.service
     ;;
   update)
-    tag=$(curl -fsSL https://api.github.com/repos/cnet999/n-ui/releases/latest | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+    tag=$(curl --proto '=https' --proto-redir '=https' -fLsS --connect-timeout 20 --max-time 60 https://api.github.com/repos/cnet999/n-ui/releases/latest | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
     if [[ ! $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
       echo '未能获取最新版本标签，请检查网络。' >&2
       exit 1
@@ -187,7 +187,7 @@ case "${1:-help}" in
         exit 0
         ;;
       upgrade)
-        curl -fsSL "https://raw.githubusercontent.com/cnet999/n-ui/$tag/deploy.sh" | bash
+        curl --proto '=https' --proto-redir '=https' -fLsS --connect-timeout 20 --max-time 300 "https://raw.githubusercontent.com/cnet999/n-ui/$tag/deploy.sh" | bash
         ;;
       *)
         echo "版本比较结果异常：$cmp" >&2

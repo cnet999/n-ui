@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -558,15 +559,34 @@ func probeHost(c Config, host, mode string) error {
 
 func probeSite(c Config) error {
 	normalizeConfigDomains(&c)
-	if err := probeHost(c, c.Domain, c.Mode); err != nil {
-		return err
+	if len(c.ExtraDomains) == 0 {
+		return probeHost(c, c.Domain, c.Mode)
 	}
+	type target struct {
+		host string
+		mode string
+	}
+	targets := make([]target, 0, 1+len(c.ExtraDomains))
+	targets = append(targets, target{host: c.Domain, mode: c.Mode})
 	for _, ed := range c.ExtraDomains {
 		m := ed.Mode
 		if m == "" || m == "inherit" {
 			m = c.Mode
 		}
-		if err := probeHost(c, ed.Domain, m); err != nil {
+		targets = append(targets, target{host: ed.Domain, mode: m})
+	}
+	errs := make([]error, len(targets))
+	var wg sync.WaitGroup
+	for i, tgt := range targets {
+		wg.Add(1)
+		go func(idx int, t target) {
+			defer wg.Done()
+			errs[idx] = probeHost(c, t.host, t.mode)
+		}(i, tgt)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
 			return err
 		}
 	}
@@ -576,14 +596,20 @@ func probeSite(c Config) error {
 func checkHealth(c Config) error {
 	attempts := 12
 	delay := 1500 * time.Millisecond
+	maxWait := 25 * time.Second
 	if c.Cert == "auto" {
 		attempts = 20
 		delay = 2 * time.Second
+		maxWait = 35 * time.Second
 	}
+	deadline := time.Now().Add(maxWait)
 	var e error
 	for i := 0; i < attempts; i++ {
 		if e = verify(c); e == nil {
 			return nil
+		}
+		if i+1 >= attempts || time.Now().Add(delay).After(deadline) {
+			break
 		}
 		time.Sleep(delay)
 	}
@@ -655,7 +681,8 @@ func applyWithPath(c Config, nextPath *string) (string, error) {
 			}
 			extraSites[ed.Domain] = id
 			keepPublic = append(keepPublic, id)
-		} else if ed.Mode == "zip" && ed.Bundle != "" {
+		}
+		if ed.Bundle != "" {
 			keepPublic = append(keepPublic, ed.Bundle)
 		}
 	}
@@ -1005,6 +1032,7 @@ func startCore(op string) error {
 	if err := service(op); err != nil {
 		return err
 	}
+	invalidateExpiryCache()
 	// A plain systemd start can be a no-op. If another process queued a
 	// reload during this call, only an actual reload/restart may acknowledge it.
 	if op == "start" {

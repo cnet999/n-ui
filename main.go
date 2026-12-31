@@ -45,6 +45,8 @@ var lock sync.Mutex
 var auth sync.Mutex
 var sessions = map[string]sessionRecord{}
 var attempts = map[string]*attemptBucket{}
+var secAttempts = map[string]*attemptBucket{}
+var loginBcryptSem = make(chan struct{}, 4)
 var lastMu sync.Mutex
 var last string
 var taskMu sync.Mutex
@@ -94,11 +96,12 @@ func validateAdminPassword(p string) error {
 }
 
 type adminSnapshot struct {
-	user        string
-	hash        string
-	ver         string
-	totpEnabled bool
-	totpSecret  string
+	user         string
+	hash         string
+	ver          string
+	totpEnabled  bool
+	totpSecret   string
+	totpLastStep int64
 }
 
 func loadCredVer() error {
@@ -113,6 +116,14 @@ func loadCredVer() error {
 }
 
 func currentCredVer() string {
+	if db != nil {
+		if v, err := get("admin_ver"); err == nil {
+			credMu.Lock()
+			cachedCredVer = v
+			credMu.Unlock()
+			return v
+		}
+	}
 	credMu.Lock()
 	v := cachedCredVer
 	credMu.Unlock()
@@ -137,11 +148,12 @@ func readAdminSnapshotLocked() (adminSnapshot, error) {
 		return adminSnapshot{}, err
 	}
 	return adminSnapshot{
-		user:        u,
-		hash:        h,
-		ver:         v,
-		totpEnabled: totpSt.Enabled,
-		totpSecret:  totpSt.Secret,
+		user:         u,
+		hash:         h,
+		ver:          v,
+		totpEnabled:  totpSt.Enabled,
+		totpSecret:   totpSt.Secret,
+		totpLastStep: totpSt.LastStep,
 	}, nil
 }
 
@@ -245,9 +257,100 @@ func adminUsername() (string, bool, error) {
 	return u, u == defaultAdminUser, nil
 }
 
+const (
+	maxAttemptBuckets          = 4096
+	maxLoginAttemptsPerMin     = 8
+	maxSecVerifyFailuresPerMin = 10
+)
+
 type attemptBucket struct {
-	count  int
-	window time.Time
+	count    int
+	inflight int
+	window   time.Time
+}
+
+func rateLimitKey(rawIP string) string {
+	if addr, err := netip.ParseAddr(strings.TrimSpace(rawIP)); err == nil {
+		addr = addr.Unmap()
+		if addr.Is6() {
+			if p, pErr := addr.Prefix(64); pErr == nil {
+				return p.Masked().String() + "/64"
+			}
+		}
+		return addr.String()
+	}
+	return rawIP
+}
+
+func evictAttemptBucketsLocked(m map[string]*attemptBucket, now time.Time) {
+	for k, b := range m {
+		if b.inflight == 0 && now.Sub(b.window) > time.Minute {
+			delete(m, k)
+		}
+	}
+	for len(m) >= maxAttemptBuckets {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, b := range m {
+			if b.inflight > 0 {
+				continue
+			}
+			if oldestKey == "" || b.window.Before(oldestTime) {
+				oldestKey, oldestTime = k, b.window
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(m, oldestKey)
+	}
+}
+
+func acquireBcryptSlot(r *http.Request) (func(), error) {
+	if r == nil {
+		loginBcryptSem <- struct{}{}
+		return func() { <-loginBcryptSem }, nil
+	}
+	select {
+	case loginBcryptSem <- struct{}{}:
+		return func() { <-loginBcryptSem }, nil
+	case <-r.Context().Done():
+		return nil, errors.New("请求已取消")
+	}
+}
+
+func checkSecAttempt(key string) error {
+	now := time.Now()
+	auth.Lock()
+	defer auth.Unlock()
+	if len(secAttempts) >= maxAttemptBuckets {
+		evictAttemptBucketsLocked(secAttempts, now)
+	}
+	if b := secAttempts[key]; b != nil && now.Sub(b.window) <= time.Minute && b.count >= maxSecVerifyFailuresPerMin {
+		return errors.New("验证尝试过多，请稍后重试")
+	}
+	return nil
+}
+
+func recordSecFailure(key string) {
+	now := time.Now()
+	auth.Lock()
+	defer auth.Unlock()
+	if len(secAttempts) >= maxAttemptBuckets {
+		evictAttemptBucketsLocked(secAttempts, now)
+	}
+	b := secAttempts[key]
+	if b == nil || now.Sub(b.window) > time.Minute {
+		b = &attemptBucket{window: now}
+		secAttempts[key] = b
+	}
+	b.count++
+}
+
+func clearSecAttempts(key string) {
+	auth.Lock()
+	delete(secAttempts, key)
+	auth.Unlock()
 }
 
 type Account struct {
@@ -589,15 +692,39 @@ func requestIsHTTPS(r *http.Request) bool {
 	return false
 }
 
-func setSessionCookie(w http.ResponseWriter, r *http.Request, id string) {
-	cookiePath := getPanelPath()
-	if cookiePath == "" {
-		cookiePath = "/"
+func currentCookiePath() string {
+	p := getPanelPath()
+	if p == "" {
+		return "/"
 	}
+	return p
+}
+
+func setSessionCookie(w http.ResponseWriter, r *http.Request, id string) {
+	cookiePath := currentCookiePath()
 	// TLS may terminate at a same-host reverse proxy or Cloudflare Tunnel.
 	// Proxy scheme headers can only strengthen the cookie Secure flag.
 	secure := requestIsHTTPS(r)
 	http.SetCookie(w, &http.Cookie{Name: "navie", Value: id, Path: cookiePath, Secure: secure, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+}
+
+func expireSessionCookieAtPath(w http.ResponseWriter, r *http.Request, cookiePath string) {
+	if cookiePath == "" {
+		cookiePath = "/"
+	}
+	secure := requestIsHTTPS(r)
+	http.SetCookie(w, &http.Cookie{Name: "navie", Value: "", Path: cookiePath, MaxAge: -1, Expires: time.Unix(0, 0), Secure: secure, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+}
+
+func rotateSessionCookiePath(w http.ResponseWriter, r *http.Request, id, prevPath string) {
+	if prevPath == "" {
+		prevPath = "/"
+	}
+	nextPath := currentCookiePath()
+	setSessionCookie(w, r, id)
+	if prevPath != nextPath {
+		expireSessionCookieAtPath(w, r, prevPath)
+	}
 }
 
 func issueSession(w http.ResponseWriter, r *http.Request, ver string) string {
@@ -627,23 +754,43 @@ func issueSession(w http.ResponseWriter, r *http.Request, ver string) string {
 }
 
 func login(w http.ResponseWriter, r *http.Request) (any, error) {
-	key := clientKey(r)
+	ip := clientKey(r)
+	rlKey := rateLimitKey(ip)
 	now := time.Now()
 	auth.Lock()
-	if len(attempts) > 1024 {
-		for k, b := range attempts {
-			if now.Sub(b.window) > time.Minute {
-				delete(attempts, k)
-			}
-		}
+	if len(attempts) >= maxAttemptBuckets {
+		evictAttemptBucketsLocked(attempts, now)
 	}
-	bucket := attempts[key]
-	if bucket != nil && now.Sub(bucket.window) <= time.Minute && bucket.count >= 8 {
+	bucket := attempts[rlKey]
+	if bucket != nil && bucket.inflight == 0 && now.Sub(bucket.window) > time.Minute {
+		bucket.count = 0
+		bucket.window = now
+	}
+	activeFailures := 0
+	if bucket != nil && now.Sub(bucket.window) <= time.Minute {
+		activeFailures = bucket.count
+	}
+	if (bucket != nil && activeFailures+bucket.inflight >= maxLoginAttemptsPerMin) ||
+		(bucket == nil && len(attempts) >= maxAttemptBuckets) {
 		auth.Unlock()
-		recordAudit(key, "login", false, "尝试次数过多触发限流")
+		recordAudit(ip, "login", false, "尝试次数过多触发限流")
 		return nil, errors.New("登录尝试过多，请稍后重试")
 	}
+	if bucket == nil {
+		bucket = &attemptBucket{window: now}
+		attempts[rlKey] = bucket
+	}
+	bucket.inflight++
 	auth.Unlock()
+
+	settled := false
+	defer func() {
+		if !settled {
+			auth.Lock()
+			bucket.inflight--
+			auth.Unlock()
+		}
+	}()
 
 	var in struct{ Username, Password, Code string }
 	decodeErr := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in)
@@ -658,35 +805,48 @@ func login(w http.ResponseWriter, r *http.Request) (any, error) {
 	if len(hashToCheck) == 0 {
 		hashToCheck = dummyBcryptHash
 	}
+	releaseBcrypt, slotErr := acquireBcryptSlot(r)
+	if slotErr != nil {
+		return nil, slotErr
+	}
 	// Always perform bcrypt verification before combining with constant-time username check
 	// so response latency never leaks whether a username is valid.
-	pwOK := bcrypt.CompareHashAndPassword(hashToCheck, []byte(in.Password)) == nil && adminHash != ""
+	pwErr := bcrypt.CompareHashAndPassword(hashToCheck, []byte(in.Password))
+	releaseBcrypt()
+	pwOK := pwErr == nil && adminHash != ""
 	userOK := subtle.ConstantTimeCompare([]byte(wantUser), []byte(in.Username)) == 1
 	valid := decodeErr == nil && userOK && pwOK
 
 	recordFailure := func(reason string) error {
 		auth.Lock()
 		now := time.Now()
-		b := attempts[key]
-		if b == nil || now.Sub(b.window) > time.Minute {
-			b = &attemptBucket{window: now}
-			attempts[key] = b
+		bucket.inflight--
+		settled = true
+		if now.Sub(bucket.window) > time.Minute {
+			bucket.window = now
+			bucket.count = 0
 		}
-		b.count++
+		bucket.count++
 		auth.Unlock()
-		recordAudit(key, "login", false, reason)
+		recordAudit(ip, "login", false, reason)
 		return errors.New(reason)
 	}
 
 	if !valid {
 		return nil, recordFailure("用户名或口令错误")
 	}
+	var matchedStep int64
 	if snap.totpEnabled {
 		if strings.TrimSpace(in.Code) == "" {
 			return map[string]any{"needTotp": true}, nil
 		}
-		if !verifyTOTP(snap.totpSecret, in.Code, time.Now()) {
+		var totpOK bool
+		matchedStep, totpOK = matchTOTPStep(snap.totpSecret, in.Code, time.Now())
+		if !totpOK {
 			return nil, recordFailure("两步验证码错误")
+		}
+		if snap.totpLastStep > 0 && matchedStep <= snap.totpLastStep {
+			return nil, recordFailure("两步验证码已使用，请等待新的动态码")
 		}
 	}
 
@@ -695,7 +855,7 @@ func login(w http.ResponseWriter, r *http.Request) (any, error) {
 	}
 
 	// Re-verify auth state under credMu right before issuing a session so a concurrent
-	// password/username change or 2FA activation cannot be bypassed by an in-flight login.
+	// password/username change, 2FA activation, or parallel OTP replay cannot slip through.
 	credMu.Lock()
 	live, err := readAdminSnapshotLocked()
 	if err != nil {
@@ -705,25 +865,47 @@ func login(w http.ResponseWriter, r *http.Request) (any, error) {
 	if live.ver != snap.ver || live.hash != snap.hash || live.user != snap.user ||
 		live.totpEnabled != snap.totpEnabled || live.totpSecret != snap.totpSecret {
 		credMu.Unlock()
-		recordAudit(key, "login", false, "登录期间管理员凭据或两步验证状态已变更")
+		recordAudit(ip, "login", false, "登录期间管理员凭据或两步验证状态已变更")
 		return nil, errCredentialConflict
 	}
+	if live.totpEnabled {
+		if live.totpLastStep > 0 && matchedStep <= live.totpLastStep {
+			credMu.Unlock()
+			return nil, recordFailure("两步验证码已使用，请等待新的动态码")
+		}
+		if err := saveTOTP(totpState{Secret: live.totpSecret, Enabled: true, LastStep: matchedStep}); err != nil {
+			credMu.Unlock()
+			return nil, errors.New("保存两步验证状态失败")
+		}
+	}
+	cachedCredVer = live.ver
 	auth.Lock()
-	delete(attempts, key)
+	bucket.inflight--
+	settled = true
+	if bucket.inflight == 0 {
+		delete(attempts, rlKey)
+	} else {
+		bucket.count = 0
+	}
 	issueSession(w, r, live.ver)
 	auth.Unlock()
 	credMu.Unlock()
 
 	if snap.totpEnabled {
-		recordAudit(key, "login", true, "用户 "+wantUser+" 口令 + 2FA 登录成功")
+		recordAudit(ip, "login", true, "用户 "+wantUser+" 口令 + 2FA 登录成功")
 	} else {
-		recordAudit(key, "login", true, "用户 "+wantUser+" 登录成功")
+		recordAudit(ip, "login", true, "用户 "+wantUser+" 登录成功")
 	}
 	return "ok", nil
 }
 
 func updateCredentials(w http.ResponseWriter, r *http.Request, requirePassword bool) (map[string]any, error) {
 	ip := clientKey(r)
+	rlKey := "cred:" + rateLimitKey(ip)
+	if err := checkSecAttempt(rlKey); err != nil {
+		recordAudit(ip, "credentials", false, "尝试次数过多触发限流")
+		return nil, err
+	}
 	var in struct{ Current, Username, Next string }
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in); err != nil {
 		return nil, errors.New("参数格式无效")
@@ -732,7 +914,14 @@ func updateCredentials(w http.ResponseWriter, r *http.Request, requirePassword b
 	if err != nil {
 		return nil, errors.New("读取管理员凭据失败")
 	}
-	if snap.hash == "" || bcrypt.CompareHashAndPassword([]byte(snap.hash), []byte(in.Current)) != nil {
+	releaseBcrypt, slotErr := acquireBcryptSlot(r)
+	if slotErr != nil {
+		return nil, slotErr
+	}
+	pwErr := bcrypt.CompareHashAndPassword([]byte(snap.hash), []byte(in.Current))
+	releaseBcrypt()
+	if snap.hash == "" || pwErr != nil {
+		recordSecFailure(rlKey)
 		recordAudit(ip, "credentials", false, "当前口令校验失败")
 		return nil, errors.New("当前口令错误")
 	}
@@ -840,6 +1029,7 @@ func updateCredentials(w http.ResponseWriter, r *http.Request, requirePassword b
 	// can never revoke or outlive the winning request's newly issued session.
 	auth.Lock()
 	clear(sessions)
+	delete(secAttempts, rlKey)
 	issueSession(w, r, nextVer)
 	auth.Unlock()
 	clearPendingTOTPs("")
@@ -1089,17 +1279,25 @@ func routes() http.Handler {
 		if op == "login" {
 			result, err = login(w, r)
 		} else {
-			c, e := r.Cookie("navie")
 			var sid string
 			curVer := currentCredVer()
+			now := time.Now()
 			auth.Lock()
 			var ok bool
-			if e == nil {
-				if rec, exists := sessions[c.Value]; exists && time.Now().Before(rec.expires) && rec.ver == curVer {
+			for _, ck := range r.Cookies() {
+				if ck.Name != "navie" || ck.Value == "" {
+					continue
+				}
+				if rec, exists := sessions[ck.Value]; exists && now.Before(rec.expires) && rec.ver == curVer {
 					ok = true
-					sid = c.Value
-					if op == "logout" {
-						delete(sessions, c.Value)
+					sid = ck.Value
+					break
+				}
+			}
+			if ok && op == "logout" {
+				for _, ck := range r.Cookies() {
+					if ck.Name == "navie" {
+						delete(sessions, ck.Value)
 					}
 				}
 			}
@@ -1110,6 +1308,11 @@ func routes() http.Handler {
 			}
 			if op == "logout" {
 				clearPendingTOTPs(sid)
+				cp := currentCookiePath()
+				expireSessionCookieAtPath(w, r, cp)
+				if cp != "/" {
+					expireSessionCookieAtPath(w, r, "/")
+				}
 			}
 			switch op {
 			case "logout":
@@ -1239,11 +1442,12 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in); err != nil {
 			return nil, errors.New("参数格式无效")
 		}
+		prevPath := currentCookiePath()
 		norm, err := setPanelPath(in.Path)
 		if err != nil {
 			return nil, err
 		}
-		setSessionCookie(w, r, sid)
+		rotateSessionCookiePath(w, r, sid, prevPath)
 		display := norm
 		if display == "" {
 			display = "/"
@@ -1269,7 +1473,7 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in); err != nil {
 			return nil, errors.New("参数格式无效")
 		}
-		if err := disableTOTP(in.Password, in.Code); err != nil {
+		if err := disableTOTP(r, in.Password, in.Code); err != nil {
 			recordAudit(ip, "totp", false, "关闭两步验证失败："+err.Error())
 			return nil, err
 		}
@@ -1285,12 +1489,13 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 		recordAudit(ip, "backup", true, "导出配置备份")
 		return payload, nil
 	case "restore":
+		prevPath := currentCookiePath()
 		res, err := restoreBackup(r.Body)
 		if err != nil {
 			recordAudit(ip, "restore", false, err.Error())
 			return nil, err
 		}
-		setSessionCookie(w, r, sid)
+		rotateSessionCookiePath(w, r, sid, prevPath)
 		recordAudit(ip, "restore", true, "导入恢复配置备份")
 		return res, nil
 	case "apply":
@@ -1344,12 +1549,13 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 				p.Config.Accounts[i].ID = token()[:16]
 			}
 		}
+		prevPath := currentCookiePath()
 		warn, err := applyWithPath(p.Config, nextPath)
 		if err != nil {
 			return nil, err
 		}
 		if nextPath != nil {
-			setSessionCookie(w, r, sid)
+			rotateSessionCookiePath(w, r, sid, prevPath)
 			return map[string]any{"ok": true, "panelPath": *nextPath, "warning": warn}, nil
 		}
 		if warn != "" {

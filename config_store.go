@@ -30,5 +30,6 @@ func commitConfig(data []byte, nextPath *string) error {
 		cachedPath = *nextPath
 		pathMu.Unlock()
 	}
+	invalidateExpiryCache()
 	return nil
 }

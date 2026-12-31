@@ -16,8 +16,24 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
+
+var (
+	expiryMu       sync.Mutex
+	expiryCacheKey string
+	expiryCacheVal string
+	expiryCacheExp time.Time
+)
+
+func invalidateExpiryCache() {
+	expiryMu.Lock()
+	expiryCacheKey = ""
+	expiryCacheVal = ""
+	expiryCacheExp = time.Time{}
+	expiryMu.Unlock()
+}
 
 func renewalLog() string {
 	b, _ := os.ReadFile("renewal.log")
@@ -71,22 +87,52 @@ func expiry(c Config) string {
 	}
 	domains := configDomains(c)
 	if len(domains) > 0 && running() {
-		var earliest time.Time
-		for _, d := range domains {
-			conn, e := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", "127.0.0.1:"+strconv.Itoa(c.Port), probeTLSConfigForHost(c, d))
-			if e == nil {
-				if len(conn.ConnectionState().PeerCertificates) > 0 {
-					t := conn.ConnectionState().PeerCertificates[0].NotAfter
-					if earliest.IsZero() || t.Before(earliest) {
-						earliest = t
+		cacheKey := fmt.Sprintf("%d|%s|%s|%s", c.Port, c.Cert, c.Chain, strings.Join(domains, ","))
+		now := time.Now()
+		expiryMu.Lock()
+		if cacheKey == expiryCacheKey && now.Before(expiryCacheExp) {
+			val := expiryCacheVal
+			expiryMu.Unlock()
+			return val
+		}
+		expiryMu.Unlock()
+
+		addr := "127.0.0.1:" + strconv.Itoa(c.Port)
+		times := make([]time.Time, len(domains))
+		var wg sync.WaitGroup
+		for i, d := range domains {
+			wg.Add(1)
+			go func(idx int, host string) {
+				defer wg.Done()
+				conn, e := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", addr, probeTLSConfigForHost(c, host))
+				if e == nil {
+					if certs := conn.ConnectionState().PeerCertificates; len(certs) > 0 {
+						times[idx] = certs[0].NotAfter
 					}
+					conn.Close()
 				}
-				conn.Close()
+			}(i, d)
+		}
+		wg.Wait()
+
+		var earliest time.Time
+		for _, t := range times {
+			if !t.IsZero() && (earliest.IsZero() || t.Before(earliest)) {
+				earliest = t
 			}
 		}
+		val := ""
+		ttl := 5 * time.Second
 		if !earliest.IsZero() {
-			return earliest.Format(time.DateOnly)
+			val = earliest.Format(time.DateOnly)
+			ttl = 15 * time.Second
 		}
+		expiryMu.Lock()
+		expiryCacheKey = cacheKey
+		expiryCacheVal = val
+		expiryCacheExp = time.Now().Add(ttl)
+		expiryMu.Unlock()
+		return val
 	}
 	return ""
 }
@@ -225,7 +271,148 @@ type dnsReq struct {
 	Credentials             map[string]string
 }
 
+type dnsCertResult struct {
+	Domain  string   `json:"Domain"`
+	Domains []string `json:"Domains,omitempty"`
+	Chain   string   `json:"Chain"`
+	Key     string   `json:"Key"`
+}
+
 var acmeHome = "/var/lib/navie/.acme.sh"
+
+func wildcardParent(d string) string {
+	idx := strings.IndexByte(d, '.')
+	if idx <= 0 || idx+1 >= len(d) {
+		return ""
+	}
+	return "*." + d[idx+1:]
+}
+
+// buildACMESANs computes a conflict-free Let's Encrypt -d list across multiple domains.
+// When wildcard is enabled, any explicit child domain (e.g. sub.example.com) already covered
+// by a sibling/apex wildcard (*.example.com) in the same order is omitted so Let's Encrypt
+// never rejects the order for wildcard overlap, while VerifyHostname still covers every domain.
+func buildACMESANs(domains []string, wildcard bool) (mainDomain string, sans []string) {
+	if len(domains) == 0 {
+		return "", nil
+	}
+	if !wildcard {
+		cp := append([]string(nil), domains...)
+		return cp[0], cp
+	}
+	allWild := make(map[string]bool, len(domains))
+	for _, d := range domains {
+		allWild["*."+d] = true
+	}
+	wildSet := make(map[string]bool, len(domains))
+	for _, d := range domains {
+		w := "*." + d
+		if allWild[wildcardParent(d)] {
+			hasDirectChild := false
+			for _, other := range domains {
+				if wildcardParent(other) == w {
+					hasDirectChild = true
+					break
+				}
+			}
+			if !hasDirectChild {
+				continue
+			}
+		}
+		wildSet[w] = true
+	}
+	seen := make(map[string]bool, len(domains)*2)
+	for _, d := range domains {
+		if !wildSet[wildcardParent(d)] && !seen[d] {
+			seen[d] = true
+			sans = append(sans, d)
+		}
+		w := "*." + d
+		if wildSet[w] && !seen[w] {
+			seen[w] = true
+			sans = append(sans, w)
+		}
+	}
+	// Ensure mainDomain (sans[0]) is a plain domain name so acme.sh directory naming is clean.
+	for i, s := range sans {
+		if !strings.HasPrefix(s, "*.") {
+			if i > 0 {
+				sans[0], sans[i] = sans[i], sans[0]
+			}
+			break
+		}
+	}
+	return sans[0], sans
+}
+
+func cloudflareStaleKeys(cleaned map[string]string) []string {
+	var stale []string
+	if cleaned["CF_Account_ID"] == "" {
+		stale = append(stale, "CF_Account_ID", "SAVED_CF_Account_ID")
+	}
+	if cleaned["CF_Zone_ID"] == "" {
+		stale = append(stale, "CF_Zone_ID", "SAVED_CF_Zone_ID")
+	}
+	if cleaned["CF_Token"] != "" && cleaned["CF_Key"] == "" {
+		stale = append(stale, "CF_Key", "SAVED_CF_Key", "CF_Email", "SAVED_CF_Email")
+	}
+	return stale
+}
+
+func filterEnvKeys(env, dropKeys []string) []string {
+	if len(dropKeys) == 0 {
+		return env
+	}
+	drop := make(map[string]bool, len(dropKeys))
+	for _, k := range dropKeys {
+		drop[k] = true
+	}
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		k, _, ok := strings.Cut(kv, "=")
+		if ok && drop[k] {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+func scrubAcmeAccountConf(home string, dropKeys []string) error {
+	if len(dropKeys) == 0 {
+		return nil
+	}
+	confPath := filepath.Join(home, "account.conf")
+	raw, err := os.ReadFile(confPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	drop := make(map[string]bool, len(dropKeys))
+	for _, k := range dropKeys {
+		drop[k] = true
+	}
+	lines := strings.Split(string(raw), "\n")
+	kept := make([]string, 0, len(lines))
+	changed := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		trimmed = strings.TrimPrefix(trimmed, "export ")
+		trimmed = strings.TrimSpace(trimmed)
+		k, _, hasEq := strings.Cut(trimmed, "=")
+		if hasEq && drop[strings.TrimSpace(k)] {
+			changed = true
+			continue
+		}
+		kept = append(kept, line)
+	}
+	if !changed {
+		return nil
+	}
+	return atomic(confPath, []byte(strings.Join(kept, "\n")), 0600)
+}
 
 func startDNS(r *http.Request) (any, error) {
 	var in dnsReq
@@ -270,6 +457,7 @@ func startDNS(r *http.Request) (any, error) {
 		}
 		return nil, errors.New("请填写 DNS 服务商 API 凭据")
 	}
+	var staleKeys []string
 	if in.Provider == "cf" {
 		if cleaned["CF_Token"] == "" && (cleaned["CF_Key"] == "" || cleaned["CF_Email"] == "") {
 			return nil, errors.New("请填写 Cloudflare API Token（CF_Token）")
@@ -282,8 +470,13 @@ func startDNS(r *http.Request) (any, error) {
 				}
 			}
 		}
+		staleKeys = cloudflareStaleKeys(cleaned)
+		env = filterEnvKeys(env, staleKeys)
 	}
 	return startTask("dns", "正在通过 DNS 验证签发证书…", func(update func(string)) (any, error) {
+		if len(staleKeys) > 0 {
+			_ = scrubAcmeAccountConf(home, staleKeys)
+		}
 		return issueDNS(home, plugin, in, env, update)
 	})
 }
@@ -301,17 +494,22 @@ func issueDNS(home, plugin string, in dnsReq, env []string, update func(string))
 	if len(domains) == 0 && in.Domain != "" {
 		domains = []string{in.Domain}
 	}
-	args := []string{"--issue", "--dns", plugin, "--accountemail", in.Email}
-	seenWild := map[string]bool{}
-	for _, d := range domains {
-		args = append(args, "-d", d)
-		if in.Wildcard && !seenWild[d] {
-			seenWild[d] = true
-			args = append(args, "-d", "*."+d)
+	mainDomain, sans := buildACMESANs(domains, in.Wildcard)
+	buildIssueArgs := func(force bool) []string {
+		args := []string{"--issue", "--dns", plugin, "--accountemail", in.Email}
+		for _, s := range sans {
+			args = append(args, "-d", s)
 		}
+		args = append(args, "--keylength", "ec-384")
+		if force {
+			args = append(args, "--force")
+		}
+		return args
 	}
-	args = append(args, "--keylength", "ec-384")
-	if out, e := run(args...); e != nil && cmdCode(e) != 2 {
+
+	out, e := run(buildIssueArgs(false)...)
+	skipped := e != nil && cmdCode(e) == 2
+	if e != nil && !skipped {
 		log.Printf("acme.sh issue failed: %v\n%s", e, out)
 		if out != "" {
 			return nil, fmt.Errorf("签发失败：%s", lastLine(out))
@@ -325,28 +523,68 @@ func issueDNS(home, plugin string, in dnsReq, env []string, update func(string))
 	if e != nil {
 		return nil, e
 	}
-	chk := buildDomainCheckConfig(domains, c.Chain, c.Key)
-	for _, f := range []string{c.Chain, c.Key} {
-		if !exists(f) {
-			if e = atomic(f, nil, 0640); e != nil {
-				return nil, e
-			}
+	prevChain, hadChainErr := os.ReadFile(c.Chain)
+	prevKey, hadKeyErr := os.ReadFile(c.Key)
+	hadPrev := hadChainErr == nil && hadKeyErr == nil && len(prevChain) > 0 && len(prevKey) > 0
+	restorePrev := func() {
+		if hadPrev {
+			_ = atomic(c.Chain, prevChain, 0640)
+			_ = atomic(c.Key, prevKey, 0640)
 		} else {
-			_ = os.Chmod(f, 0640)
+			_ = os.RemoveAll(filepath.Dir(c.Key))
 		}
 	}
-	if out, e := run("--install-cert", "-d", domains[0], "--ecc", "--fullchain-file", c.Chain, "--key-file", c.Key, "--reloadcmd", "/usr/local/lib/navie/renew"); e != nil {
-		log.Printf("acme.sh install-cert failed: %v\n%s", e, out)
-		return nil, errors.New("证书安装失败")
+
+	chk := buildDomainCheckConfig(domains, c.Chain, c.Key)
+	installAndCheck := func() error {
+		if err := os.MkdirAll(filepath.Dir(c.Key), 0750); err != nil {
+			return err
+		}
+		for _, f := range []string{c.Chain, c.Key} {
+			if !exists(f) {
+				if err := atomic(f, nil, 0640); err != nil {
+					return err
+				}
+			} else {
+				_ = os.Chmod(f, 0640)
+			}
+		}
+		if instOut, instErr := run("--install-cert", "-d", mainDomain, "--ecc", "--fullchain-file", c.Chain, "--key-file", c.Key, "--reloadcmd", "/usr/local/lib/navie/renew"); instErr != nil {
+			log.Printf("acme.sh install-cert failed: %v\n%s", instErr, instOut)
+			return errors.New("证书安装失败")
+		}
+		for _, f := range []string{c.Chain, c.Key} {
+			_ = os.Chmod(f, 0640)
+		}
+		return checkPair(chk)
 	}
-	for _, f := range []string{c.Chain, c.Key} {
-		_ = os.Chmod(f, 0640)
+
+	err := installAndCheck()
+	if err != nil && skipped {
+		if update != nil {
+			update("检测到现有证书未覆盖全部域名，正在强制重新签发…")
+		}
+		if fOut, fErr := run(buildIssueArgs(true)...); fErr != nil {
+			restorePrev()
+			log.Printf("acme.sh forced issue failed: %v\n%s", fErr, fOut)
+			if fOut != "" {
+				return nil, fmt.Errorf("签发失败：%s", lastLine(fOut))
+			}
+			return nil, errors.New("签发失败，请核对 DNS 凭据、域名和解析权限")
+		}
+		err = installAndCheck()
 	}
-	if e = checkPair(chk); e != nil {
-		return nil, e
+	if err != nil {
+		restorePrev()
+		return nil, err
 	}
-	c.Domain = domains[0]
-	return c, nil
+	invalidateExpiryCache()
+	return dnsCertResult{
+		Domain:  domains[0],
+		Domains: domains,
+		Chain:   c.Chain,
+		Key:     c.Key,
+	}, nil
 }
 
 func lastLine(s string) string {
@@ -368,21 +606,42 @@ func gcCerts(c Config) {
 		return
 	}
 	keep := map[string]bool{}
-	if c.Domain != "" {
-		keep["dns-"+strings.ToLower(c.Domain)] = true
-	}
-	for _, p := range []string{c.Chain, c.Key} {
-		if p != "" {
-			keep[filepath.Base(filepath.Dir(p))] = true
+	protectCfg := func(cfg Config) {
+		for _, d := range configDomains(cfg) {
+			keep["dns-"+d] = true
+		}
+		for _, p := range []string{cfg.Chain, cfg.Key} {
+			if p != "" {
+				keep[filepath.Base(filepath.Dir(p))] = true
+			}
 		}
 	}
+	protectCfg(c)
+	if d, dErr := loadDraft(); dErr == nil && d != nil {
+		protectCfg(d.Config)
+	}
 	cutoff := time.Now().Add(-10 * time.Minute)
+	acmeBin := filepath.Join(acmeHome, "acme.sh")
 	for _, ent := range entries {
-		if !ent.IsDir() || keep[ent.Name()] || !match("[a-f0-9]{48}", ent.Name()) {
+		name := ent.Name()
+		if !ent.IsDir() || keep[name] {
+			continue
+		}
+		isUpload := match("[a-f0-9]{48}", name)
+		retiredDomain := ""
+		if strings.HasPrefix(name, "dns-") {
+			if d := strings.TrimPrefix(name, "dns-"); domain(d) {
+				retiredDomain = d
+			}
+		}
+		if !isUpload && retiredDomain == "" {
 			continue
 		}
 		if info, err := ent.Info(); err == nil && info.ModTime().Before(cutoff) {
-			_ = os.RemoveAll(filepath.Join("certs", ent.Name()))
+			_ = os.RemoveAll(filepath.Join("certs", name))
+			if retiredDomain != "" && exists(acmeBin) {
+				_, _ = command(15*time.Second, acmeBin, "--home", acmeHome, "--remove", "-d", retiredDomain, "--ecc")
+			}
 		}
 	}
 }

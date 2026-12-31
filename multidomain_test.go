@@ -435,4 +435,384 @@ func TestMultiDomainExportAndSubscriptions(t *testing.T) {
 	if remoteDoc["outbounds"].([]any)[0].(map[string]any)["default"] != "手机 · b.example.net · QUIC" {
 		t.Fatalf("remote sing-box subscription did not honor ?host=b.example.net&proto=quic: %s", sbW.Body.String())
 	}
+
+	// Plaintext HTTP via reverse proxy (X-Forwarded-Proto: http / CF-Visitor http) MUST be rejected with 403!
+	plainReq1 := httptest.NewRequest("GET", "http://panel.example.org:8888"+baseTokenPath, nil)
+	plainReq1.Header.Set("X-Forwarded-Proto", "http")
+	plainW1 := httptest.NewRecorder()
+	h.ServeHTTP(plainW1, plainReq1)
+	if plainW1.Code != 403 {
+		t.Fatalf("expected 403 when X-Forwarded-Proto=http on subscription, got %d", plainW1.Code)
+	}
+	plainReq2 := httptest.NewRequest("GET", "http://panel.example.org:8888"+u.RequestURI(), nil)
+	plainReq2.Header.Set("CF-Visitor", `{"scheme":"http"}`)
+	plainW2 := httptest.NewRecorder()
+	h.ServeHTTP(plainW2, plainReq2)
+	if plainW2.Code != 403 {
+		t.Fatalf("expected 403 when CF-Visitor scheme=http on subscription, got %d", plainW2.Code)
+	}
+	httpsProxyReq := httptest.NewRequest("GET", "http://panel.example.org:8888"+baseTokenPath, nil)
+	httpsProxyReq.Header.Set("X-Forwarded-Proto", "https")
+	httpsProxyW := httptest.NewRecorder()
+	h.ServeHTTP(httpsProxyW, httpsProxyReq)
+	if httpsProxyW.Code != 200 {
+		t.Fatalf("expected 200 when X-Forwarded-Proto=https on local reverse proxy, got %d", httpsProxyW.Code)
+	}
+}
+
+func TestConcurrentLoginRateLimitAndIPv6Subnet(t *testing.T) {
+	fixture(t)
+	local = true
+	t.Setenv("NAVIE_TRUST_PROXY", "1")
+	pw, _ := json.Marshal("correct-admin-pass-123")
+	_ = pw
+	if err := resetAdminCLI("admin", []byte("correct-admin-pass-123")); err != nil {
+		t.Fatal(err)
+	}
+	h := routes()
+
+	// 1) Launch 32 concurrent failed login requests from a single IP at the exact same instant.
+	// Pre-reservation MUST ensure at most 8 evaluate credentials and at least 24 get rate-limited immediately.
+	const burst = 32
+	start := make(chan struct{})
+	codes := make(chan string, burst)
+	for i := 0; i < burst; i++ {
+		go func() {
+			<-start
+			req := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/login", strings.NewReader(`{"Username":"admin","Password":"wrong-password-attempt"}`))
+			req.RemoteAddr = "127.0.0.1:50000"
+			req.Header.Set("X-Navie", "1")
+			req.Header.Set("X-Forwarded-For", "198.51.100.77")
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			codes <- w.Body.String()
+		}()
+	}
+	close(start)
+	evaluated, limited := 0, 0
+	for i := 0; i < burst; i++ {
+		body := <-codes
+		switch {
+		case strings.Contains(body, "用户名或口令错误"):
+			evaluated++
+		case strings.Contains(body, "登录尝试过多"):
+			limited++
+		default:
+			t.Fatalf("unexpected concurrent login response: %q", body)
+		}
+	}
+	if evaluated != maxLoginAttemptsPerMin || limited != burst-maxLoginAttemptsPerMin {
+		t.Fatalf("TOCTOU rate-limit leak: evaluated=%d (want %d), limited=%d (want %d)",
+			evaluated, maxLoginAttemptsPerMin, limited, burst-maxLoginAttemptsPerMin)
+	}
+
+	// 2) IPv6 /64 subnet grouping: 8 failures from 8 different /128 hosts in 2001:db8:1111:2222::/64 lock out the 9th host.
+	for i := 1; i <= 8; i++ {
+		req := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/login", strings.NewReader(`{"Username":"admin","Password":"wrong"}`))
+		req.RemoteAddr = "127.0.0.1:50000"
+		req.Header.Set("X-Navie", "1")
+		req.Header.Set("X-Forwarded-For", fmt.Sprintf("2001:db8:1111:2222::%x", i))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != 400 || !strings.Contains(w.Body.String(), "用户名或口令错误") {
+			t.Fatalf("IPv6 attempt %d unexpected: %d %s", i, w.Code, w.Body.String())
+		}
+	}
+	reqBlocked6 := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/login", strings.NewReader(`{"Username":"admin","Password":"correct-admin-pass-123"}`))
+	reqBlocked6.RemoteAddr = "127.0.0.1:50000"
+	reqBlocked6.Header.Set("X-Navie", "1")
+	reqBlocked6.Header.Set("X-Forwarded-For", "2001:db8:1111:2222::9999")
+	wBlocked6 := httptest.NewRecorder()
+	h.ServeHTTP(wBlocked6, reqBlocked6)
+	if wBlocked6.Code != 400 || !strings.Contains(wBlocked6.Body.String(), "登录尝试过多") {
+		t.Fatalf("expected IPv6 /64 sibling address locked out, got %d %s", wBlocked6.Code, wBlocked6.Body.String())
+	}
+
+	// Distinct IPv6 /64 subnet logs in normally.
+	reqOther6 := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/login", strings.NewReader(`{"Username":"admin","Password":"correct-admin-pass-123"}`))
+	reqOther6.RemoteAddr = "127.0.0.1:50000"
+	reqOther6.Header.Set("X-Navie", "1")
+	reqOther6.Header.Set("X-Forwarded-For", "2001:db8:1111:3333::1")
+	wOther6 := httptest.NewRecorder()
+	h.ServeHTTP(wOther6, reqOther6)
+	if wOther6.Code != 200 {
+		t.Fatalf("distinct IPv6 /64 blocked: %d %s", wOther6.Code, wOther6.Body.String())
+	}
+}
+
+func TestTOTPReplayPreventionAndCookieLifecycle(t *testing.T) {
+	fixture(t)
+	local = true
+	if err := resetAdminCLI("admin", []byte("replay-guard-pass-123")); err != nil {
+		t.Fatal(err)
+	}
+	h := routes()
+	post := func(target, body, ip string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "http://127.0.0.1:7891"+target, strings.NewReader(body))
+		req.RemoteAddr = ip + ":51000"
+		req.Header.Set("X-Navie", "1")
+		for _, ck := range cookies {
+			if ck != nil {
+				req.AddCookie(ck)
+			}
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+
+	// Enable 2FA.
+	lw := post("/api/login", `{"Username":"admin","Password":"replay-guard-pass-123"}`, "192.0.2.10")
+	c1 := lw.Result().Cookies()[0]
+	sw := post("/api/totp/setup", "{}", "192.0.2.10", c1)
+	var setup struct{ Secret string }
+	_ = json.Unmarshal(sw.Body.Bytes(), &setup)
+	curStep := time.Now().Unix() / 30
+	code0, _ := totpCodeAt(setup.Secret, curStep-1)
+	ew := post("/api/totp/enable", `{"Code":"`+code0+`"}`, "192.0.2.10", c1)
+	if ew.Code != 200 {
+		t.Fatalf("totp/enable failed: %d %s", ew.Code, ew.Body.String())
+	}
+
+	// First login with code0 (step = curStep-1) succeeds; immediate replay of code0 MUST fail!
+	l1 := post("/api/login", `{"Username":"admin","Password":"replay-guard-pass-123","Code":"`+code0+`"}`, "192.0.2.11")
+	if l1.Code != 200 {
+		t.Fatalf("first 2FA login failed: %d %s", l1.Code, l1.Body.String())
+	}
+	lReplay := post("/api/login", `{"Username":"admin","Password":"replay-guard-pass-123","Code":"`+code0+`"}`, "192.0.2.12")
+	if lReplay.Code != 400 || !strings.Contains(lReplay.Body.String(), "已使用") {
+		t.Fatalf("expected replayed TOTP rejected, got %d %s", lReplay.Code, lReplay.Body.String())
+	}
+
+	// Next 30s step (curStep) succeeds once, even under parallel race at the exact same instant!
+	code1, _ := totpCodeAt(setup.Secret, curStep)
+	raceStart := make(chan struct{})
+	raceCodes := make(chan int, 2)
+	for idx := 0; idx < 2; idx++ {
+		ip := fmt.Sprintf("192.0.2.%d", 20+idx)
+		go func(clientIP string) {
+			<-raceStart
+			w := post("/api/login", `{"Username":"admin","Password":"replay-guard-pass-123","Code":"`+code1+`"}`, clientIP)
+			raceCodes <- w.Code
+		}(ip)
+	}
+	close(raceStart)
+	rc1, rc2 := <-raceCodes, <-raceCodes
+	if !((rc1 == 200 && rc2 == 400) || (rc1 == 400 && rc2 == 200)) {
+		t.Fatalf("parallel TOTP replay race must allow at most one 200, got %d and %d", rc1, rc2)
+	}
+
+	// Cookie shadowing protection: stale dead cookie placed BEFORE live cookie must NOT block access.
+	liveCookie := l1.Result().Cookies()[0]
+	staleCookie := &http.Cookie{Name: "navie", Value: "dead-old-path-session"}
+	if w := post("/api/state", "", "192.0.2.11", staleCookie, liveCookie); w.Code != 200 {
+		t.Fatalf("stale cookie shadowed valid cookie: %d %s", w.Code, w.Body.String())
+	}
+
+	// Changing panel path expires old cookie path while issuing new cookie path.
+	wPath := post("/api/settings/path", `{"Path":"/ops-room/"}`, "192.0.2.11", liveCookie)
+	if wPath.Code != 200 {
+		t.Fatalf("settings/path failed: %d %s", wPath.Code, wPath.Body.String())
+	}
+	var sawNewPath, sawExpiredRoot bool
+	for _, ck := range wPath.Result().Cookies() {
+		if ck.Path == "/ops-room/" && ck.Value == liveCookie.Value && ck.MaxAge >= 0 {
+			sawNewPath = true
+		}
+		if ck.Path == "/" && ck.MaxAge < 0 {
+			sawExpiredRoot = true
+		}
+	}
+	if !sawNewPath || !sawExpiredRoot {
+		t.Fatalf("expected new path cookie + expired old path cookie, got %+v", wPath.Result().Cookies())
+	}
+
+	// Direct DB update (simulating CLI `panel reset-path` without service restart) takes effect immediately.
+	if err := set("panel_path", ""); err != nil {
+		t.Fatal(err)
+	}
+	if w := post("/api/state", "", "192.0.2.11", liveCookie); w.Code != 200 {
+		t.Fatalf("live panel_path DB sync failed without restart: %d %s", w.Code, w.Body.String())
+	}
+
+	// Logout clears browser cookies via MaxAge < 0.
+	wOut := post("/api/logout", "", "192.0.2.11", liveCookie)
+	if wOut.Code != 200 || len(wOut.Result().Cookies()) == 0 || wOut.Result().Cookies()[0].MaxAge >= 0 {
+		t.Fatalf("logout did not expire browser cookie: %d %+v", wOut.Code, wOut.Result().Cookies())
+	}
+}
+
+func TestBuildACMESANsWildcardNoOverlapAndSelfHeal(t *testing.T) {
+	// 1) Verify buildACMESANs never produces Boulder wildcard overlap and covers every domain via x509.VerifyHostname.
+	cases := []struct {
+		name     string
+		domains  []string
+		wildcard bool
+		wantMain string
+		wantSANs []string
+	}{
+		{
+			name:     "apex-plus-subdomain-wildcard",
+			domains:  []string{"example.com", "node1.example.com"},
+			wildcard: true,
+			wantMain: "example.com",
+			wantSANs: []string{"example.com", "*.example.com"},
+		},
+		{
+			name:     "subdomain-first-then-apex-wildcard",
+			domains:  []string{"node1.example.com", "example.com"},
+			wildcard: true,
+			wantMain: "example.com",
+			wantSANs: []string{"example.com", "*.example.com"},
+		},
+		{
+			name:     "two-sibling-subdomains-wildcard",
+			domains:  []string{"a.example.com", "b.example.com"},
+			wildcard: true,
+			wantMain: "a.example.com",
+			wantSANs: []string{"a.example.com", "*.a.example.com", "b.example.com", "*.b.example.com"},
+		},
+		{
+			name:     "three-tier-hierarchy-wildcard",
+			domains:  []string{"example.com", "node1.example.com", "deep.node1.example.com"},
+			wildcard: true,
+			wantMain: "example.com",
+			wantSANs: []string{"example.com", "*.example.com", "*.node1.example.com"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mainDom, sans := buildACMESANs(tc.domains, tc.wildcard)
+			if mainDom != tc.wantMain || strings.Join(sans, ",") != strings.Join(tc.wantSANs, ",") {
+				t.Fatalf("got main=%q sans=%v, want main=%q sans=%v", mainDom, sans, tc.wantMain, tc.wantSANs)
+			}
+			// Prove zero Let's Encrypt Boulder checkWildcardOverlap conflicts AND 100% x509 VerifyHostname coverage!
+			wildPresent := map[string]bool{}
+			for _, s := range sans {
+				if strings.HasPrefix(s, "*.") {
+					wildPresent[s] = true
+				}
+			}
+			for _, s := range sans {
+				if !strings.HasPrefix(s, "*.") && wildPresent[wildcardParent(s)] {
+					t.Fatalf("Boulder wildcard overlap violation: %q coexists with %q in %v", s, wildcardParent(s), sans)
+				}
+			}
+			dir := t.TempDir()
+			chain, _ := writeSelfSignedSAN(t, dir, sans)
+			rawPEM, _ := os.ReadFile(chain)
+			blk, _ := pem.Decode(rawPEM)
+			crt, err := x509.ParseCertificate(blk.Bytes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, d := range tc.domains {
+				if err := crt.VerifyHostname(d); err != nil {
+					t.Fatalf("generated SANs %v failed to cover input domain %q: %v", sans, d, err)
+				}
+			}
+		})
+	}
+
+	// 2) Verify scrubAcmeAccountConf strips poisoned SAVED_CF_Account_ID & SAVED_CF_Zone_ID when left empty.
+	mockHome := t.TempDir()
+	accConf := filepath.Join(mockHome, "account.conf")
+	initialConf := strings.Join([]string{
+		"ACCOUNT_EMAIL='ops@example.com'",
+		"SAVED_CF_Token='old-token'",
+		"SAVED_CF_Account_ID='wrong-email@example.com'",
+		"CF_Account_ID='wrong-email@example.com'",
+		"SAVED_CF_Zone_ID='single-zone-123'",
+		"export SAVED_CF_Key='legacy-global-key'",
+		"USER_PATH='/usr/local/bin'",
+	}, "\n") + "\n"
+	if err := os.WriteFile(accConf, []byte(initialConf), 0600); err != nil {
+		t.Fatal(err)
+	}
+	stale := cloudflareStaleKeys(map[string]string{"CF_Token": "new-scoped-token"})
+	if err := scrubAcmeAccountConf(mockHome, stale); err != nil {
+		t.Fatalf("scrubAcmeAccountConf failed: %v", err)
+	}
+	cleanedBytes, _ := os.ReadFile(accConf)
+	cleanedStr := string(cleanedBytes)
+	for _, banned := range []string{"CF_Account_ID", "CF_Zone_ID", "CF_Key"} {
+		if strings.Contains(cleanedStr, banned) {
+			t.Fatalf("stale key %s survived account.conf scrub:\n%s", banned, cleanedStr)
+		}
+	}
+	if !strings.Contains(cleanedStr, "ACCOUNT_EMAIL='ops@example.com'") || !strings.Contains(cleanedStr, "SAVED_CF_Token='old-token'") {
+		t.Fatalf("unrelated keys stripped from account.conf:\n%s", cleanedStr)
+	}
+}
+
+func TestExtraDomainStaticBundlePreservedAcrossModeSwitch(t *testing.T) {
+	fixture(t)
+	origService, origRunning, origHealth, origFree, origUDP := service, running, health, portFree, udpPortFree
+	defer func() {
+		service, running, health, portFree, udpPortFree = origService, origRunning, origHealth, origFree, origUDP
+	}()
+	_ = os.Mkdir("core", 0750)
+	_ = atomic("core/caddy", []byte("bin"), 0750)
+	running = func() bool { return true }
+	portFree = func(int) bool { return true }
+	udpPortFree = func(int) bool { return true }
+	service = func(string) error { return nil }
+	health = func(Config) error { return nil }
+
+	extraBundle := strings.Repeat("e", 48)
+	bundleDir := filepath.Join("public", extraBundle)
+	if err := os.MkdirAll(bundleDir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "index.html"), []byte("<h1>Extra Static</h1>"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-30 * time.Minute)
+	_ = os.Chtimes(bundleDir, oldTime, oldTime)
+
+	// Switch extra domain temporarily to "template" while retaining Bundle reference -> gcPublic MUST NOT delete extraBundle!
+	cfg, _ := current()
+	cfg.Domain = "a.example.com"
+	cfg.ExtraDomains = []DomainSite{{
+		Domain: "b.example.net",
+		Mode:   "template",
+		Site:   "studio",
+		Title:  "Temp Template",
+		Bundle: extraBundle,
+	}}
+	if _, err := apply(cfg); err != nil {
+		t.Fatalf("apply with extra template mode failed: %v", err)
+	}
+	if !exists(filepath.Join(bundleDir, "index.html")) {
+		t.Fatal("gcPublic deleted extra domain's saved Bundle while temporarily in template mode")
+	}
+	// Switching back to "zip" succeeds cleanly!
+	cfg.ExtraDomains[0].Mode = "zip"
+	if _, err := apply(cfg); err != nil {
+		t.Fatalf("switching extra domain back to zip failed: %v", err)
+	}
+}
+
+func TestSystemdIsolationAndScriptChecksums(t *testing.T) {
+	for _, unit := range []string{"navie-core.service", "navie-check.service", "navie-validate.service", "navie-inspect.service"} {
+		raw, err := os.ReadFile(unit)
+		if err != nil {
+			t.Fatalf("read %s: %v", unit, err)
+		}
+		s := string(raw)
+		if !strings.Contains(s, "-/etc/navie/panel") || !strings.Contains(s, "-/etc/navie/panel.env") {
+			t.Fatalf("%s missing /etc/navie/panel isolation in InaccessiblePaths:\n%s", unit, s)
+		}
+	}
+	navieScript, err := os.ReadFile("navie")
+	if err != nil {
+		t.Fatalf("read navie: %v", err)
+	}
+	ns := string(navieScript)
+	if !strings.Contains(ns, "86aaff8ad8b4fd1c93a3fd376d2f7a90640d904fd84ccb28fdb60bdd72a1a3a7  acme.tar.gz") ||
+		!strings.Contains(ns, "sha256sum -c -") ||
+		!strings.Contains(ns, "--proto '=https'") {
+		t.Fatalf("navie script missing acme.sh SHA-256 verification or HTTPS proto enforcement")
+	}
 }

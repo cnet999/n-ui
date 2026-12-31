@@ -363,8 +363,22 @@ func clashProfile(c Config, a Account) string {
 	return out.String()
 }
 
+func requestExplicitlyPlainHTTP(r *http.Request) bool {
+	if r.TLS != nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "http") {
+		return true
+	}
+	cfv := strings.ToLower(r.Header.Get("CF-Visitor"))
+	if strings.Contains(cfv, `"scheme":"http"`) && !strings.Contains(cfv, `"scheme":"https"`) {
+		return true
+	}
+	return false
+}
+
 func serveSubscription(w http.ResponseWriter, r *http.Request) {
-	if r.TLS == nil && !local {
+	if (r.TLS == nil && !local) || requestExplicitlyPlainHTTP(r) {
 		http.Error(w, "请通过 HTTPS 或同机 HTTPS 反代访问订阅", http.StatusForbidden)
 		return
 	}

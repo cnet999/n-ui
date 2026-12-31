@@ -337,6 +337,11 @@ func installBinary(tag string, bin []byte) error {
 	lock.Lock()
 	defer lock.Unlock()
 	const live = "core/caddy"
+	if exists(conf) {
+		if _, err := recoverApply(false); err != nil {
+			return err
+		}
+	}
 	if e := atomic("core/staged", bin, 0750); e != nil {
 		return e
 	}
@@ -347,15 +352,21 @@ func installBinary(tag string, bin []byte) error {
 	configured := exists(conf)
 	wasRunning := running()
 	if configured {
-		data, e := os.ReadFile(conf)
-		if e != nil {
-			return e
-		}
-		if e = atomic("core/backup.conf", data, 0640); e != nil {
-			return e
-		}
-		if e = service("validate"); e != nil {
-			return errors.New("新核心不兼容现有配置")
+		err := withSyncLock(func() error {
+			data, e := os.ReadFile(conf)
+			if e != nil {
+				return e
+			}
+			if e = atomic("core/backup.conf", data, 0640); e != nil {
+				return e
+			}
+			if e = service("validate"); e != nil {
+				return errors.New("新核心不兼容现有配置")
+			}
+			return nil
+		})
+		if err != nil {
+			return err
 		}
 	}
 	if old {
@@ -373,6 +384,9 @@ func installBinary(tag string, bin []byte) error {
 		if e == nil {
 			if e = service("restart"); e == nil {
 				e = health(c)
+				if e != nil && c.Cert == "auto" && running() && tcpReachable(c.Port) && isTLSPendingErr(e) {
+					e = nil
+				}
 			}
 		}
 	}
@@ -380,6 +394,7 @@ func installBinary(tag string, bin []byte) error {
 		e = set("version", tag)
 	}
 	if e == nil {
+		invalidateExpiryCache()
 		return nil
 	}
 	if !old {
@@ -388,18 +403,24 @@ func installBinary(tag string, bin []byte) error {
 	}
 	re := atomicCopy("core/backup", live, 0750)
 	if configured && wasRunning && re == nil {
-		re = atomicCopy("core/backup.conf", conf, 0640)
+		re = withSyncLock(func() error {
+			return atomicCopy("core/backup.conf", conf, 0640)
+		})
 		if re == nil {
 			re = service("restart")
 		}
 		if re == nil {
 			if c, ce := current(); ce == nil {
 				re = health(c)
+				if re != nil && c.Cert == "auto" && running() && tcpReachable(c.Port) && isTLSPendingErr(re) {
+					re = nil
+				}
 			} else {
 				re = ce
 			}
 		}
 	}
+	invalidateExpiryCache()
 	if re != nil {
 		return fmt.Errorf("升级异常 %v，回滚失败 %v", e, re)
 	}

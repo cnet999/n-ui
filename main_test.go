@@ -111,7 +111,9 @@ func fixture(t *testing.T) {
 	auth.Lock()
 	clear(sessions)
 	clear(attempts)
+	clear(secAttempts)
 	auth.Unlock()
+	invalidateExpiryCache()
 	taskMu.Lock()
 	currentJob = nil
 	taskMu.Unlock()
