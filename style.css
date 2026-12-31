@@ -1405,8 +1405,14 @@ section,
   color: var(--ink-2);
 }
 
-.account-item .pair label {
+.account-item .pair label,
+.account-item .pair .field-cell {
   margin: 6px 0 10px;
+  min-width: 0;
+}
+
+.account-item .pair .field-cell > label {
+  margin: 0;
 }
 
 .inset-panel {

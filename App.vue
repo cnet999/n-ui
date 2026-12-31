@@ -1137,10 +1137,36 @@ function apply() {
   );
 }
 
+const USERNAME_CHARS = "abcdefghjkmnpqrstuvwxyz23456789";
+
 function random() {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (x) =>
     x.toString(16).padStart(2, "0"),
   ).join("");
+}
+
+function randomUsername(exclude?: User): string {
+  const taken = new Set(
+    (c.value.Accounts || [])
+      .filter((x: User) => x !== exclude && x.Name)
+      .map((x: User) => x.Name.trim()),
+  );
+  const limit = Math.floor(256 / USERNAME_CHARS.length) * USERNAME_CHARS.length;
+  for (let tries = 0; tries < 32; tries++) {
+    let suffix = "";
+    while (suffix.length < 8) {
+      const buf = crypto.getRandomValues(new Uint8Array(16));
+      for (const byte of buf) {
+        if (byte < limit) {
+          suffix += USERNAME_CHARS[byte % USERNAME_CHARS.length];
+          if (suffix.length === 8) break;
+        }
+      }
+    }
+    const cand = "u_" + suffix;
+    if (!taken.has(cand)) return cand;
+  }
+  return "u_" + random().slice(0, 10);
 }
 
 function add() {
@@ -1154,6 +1180,27 @@ function add() {
   };
   c.value.Accounts.push(u);
   shown.value[rowKey(u)] = true;
+}
+
+function addRandom() {
+  const u: User = {
+    ID: random().slice(0, 16),
+    Name: randomUsername(),
+    Password: random(),
+    Remark: "",
+    Enabled: true,
+    Expires: "",
+  };
+  c.value.Accounts.push(u);
+  shown.value[rowKey(u)] = true;
+  setFeedback(`已生成随机账号 ${u.Name} 与密码，请保存并应用`, false);
+}
+
+function randomizeAccount(a: User) {
+  a.Name = randomUsername(a);
+  a.Password = random();
+  shown.value[rowKey(a)] = true;
+  setFeedback(`已重新随机生成账号 ${a.Name} 与密码`, false);
 }
 
 async function copyText(text: string, label = "已复制") {
@@ -2195,18 +2242,32 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
           <section>
             <div class="card-head">
               <h3><Users aria-hidden="true" />代理账号</h3>
-              <button type="button" class="primary" @click="add">
-                <Plus aria-hidden="true" />添加账号
-              </button>
+              <div class="row">
+                <button
+                  type="button"
+                  title="新增一条包含随机用户名与密码的代理账号"
+                  @click="addRandom"
+                >
+                  <Shuffle aria-hidden="true" />随机生成账号
+                </button>
+                <button type="button" class="primary" @click="add">
+                  <Plus aria-hidden="true" />添加账号
+                </button>
+              </div>
             </div>
             <p class="hint">
               未设置有效账号时仅提供伪装网站。停用或到期后拒绝新连接，已有连接自然结束；时间均按本地时区解析。
             </p>
             <div v-if="!c.Accounts?.length" class="empty-state">
               <p>当前尚未创建代理账号。</p>
-              <button type="button" @click="add">
-                <Plus aria-hidden="true" />创建第一个代理账号
-              </button>
+              <div class="row">
+                <button type="button" class="primary" @click="addRandom">
+                  <Shuffle aria-hidden="true" />随机生成账号
+                </button>
+                <button type="button" @click="add">
+                  <Plus aria-hidden="true" />创建第一个代理账号
+                </button>
+              </div>
             </div>
             <div v-else class="account-list">
               <div
@@ -2248,6 +2309,14 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                     <button
                       type="button"
                       class="btn-sm"
+                      title="同时随机生成该账号的用户名和密码"
+                      @click="randomizeAccount(a)"
+                    >
+                      <Shuffle aria-hidden="true" />随机账密
+                    </button>
+                    <button
+                      type="button"
+                      class="btn-sm"
                       :disabled="dirty || !a.ID || !active(a)"
                       :title="a.ID ? '复制此账号的订阅地址' : '请先保存账号'"
                       @click="manageSubscription(a)"
@@ -2275,7 +2344,36 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                 </div>
 
                 <div class="pair">
-                  <label>用户名<input v-model.trim="a.Name" /></label>
+                  <div class="field-cell">
+                    <label :for="'acct-user-' + rowKey(a)">用户名</label>
+                    <div class="row input-group">
+                      <input
+                        :id="'acct-user-' + rowKey(a)"
+                        class="mono"
+                        v-model.trim="a.Name"
+                        placeholder="输入或点右侧随机生成"
+                      />
+                      <button
+                        type="button"
+                        class="icon-btn"
+                        title="复制账号名"
+                        aria-label="复制账号名"
+                        :disabled="!a.Name"
+                        @click="copyText(a.Name, '已复制账号用户名')"
+                      >
+                        <Copy aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        class="icon-btn"
+                        title="随机账号名"
+                        aria-label="随机账号名"
+                        @click="a.Name = randomUsername(a)"
+                      >
+                        <Shuffle aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
                   <label
                     >备注（可选）<input
                       v-model.trim="a.Remark"

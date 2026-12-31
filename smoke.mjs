@@ -22,6 +22,7 @@ assert.equal(execFileSync(bin, ['compare-version', 'v1.6.0', 'v1.6.0']).toString
 assert.equal(execFileSync(bin, ['compare-version', 'v1.6.0', 'v1.7.0']).toString().trim(), 'upgrade')
 assert.equal(execFileSync(bin, ['compare-version', 'v1.9.0', 'v1.10.0']).toString().trim(), 'upgrade')
 assert.equal(execFileSync(bin, ['compare-version', 'v1.10.0', 'v1.11.0']).toString().trim(), 'upgrade')
+assert.equal(execFileSync(bin, ['compare-version', 'v1.11.0', 'v1.12.0']).toString().trim(), 'upgrade')
 // Verify `panel sync-core` fails closed when Caddyfile exists without panel.db (and never creates an empty DB).
 const orphanDir = mkdtempSync(resolve(tmpdir(), 'navie-sync-orphan-'))
 try {
@@ -77,8 +78,8 @@ try {
   await page.getByLabel('管理员密码').fill(pwd)
   await click('登录')
   await page.locator('.hero').waitFor()
-  await page.locator('.line', { hasText: '面板版本' }).getByText('1.11.0').waitFor()
-  await page.locator('aside .brand-ver').getByText('v1.11.0').waitFor()
+  await page.locator('.line', { hasText: '面板版本' }).getByText('1.12.0').waitFor()
+  await page.locator('aside .brand-ver').getByText('v1.12.0').waitFor()
   await page.locator('.line', { hasText: '管理员账号' }).getByText(initUser).waitFor()
   await page.locator('.line', { hasText: 'UDP 端口 (QUIC)' }).waitFor()
 
@@ -189,6 +190,34 @@ try {
   await page.getByTitle('隐藏密码').click()
   assert.equal(await pwdInput.getAttribute('type'), 'password')
 
+  // Test random account + password generation (card-level button, per-field random username, per-row random credentials).
+  await page.locator('.card-head').getByRole('button', { name: '随机生成账号', exact: true }).click()
+  const randItem = page.locator('.account-item').nth(1)
+  const randUserInput = randItem.getByLabel('用户名')
+  const randPwdInput = randItem.getByPlaceholder('留空保留原密码')
+  const genUser1 = await randUserInput.inputValue()
+  const genPwd1 = await randPwdInput.inputValue()
+  assert.match(genUser1, /^u_[a-z0-9]{8}$/, `unexpected random username: ${genUser1}`)
+  assert.equal(genPwd1.length, 32, 'expected 32-char random password')
+  assert.equal(await randPwdInput.getAttribute('type'), 'text')
+  assert.notEqual(genUser1, 'alice')
+
+  // Single-field random username regenerates username only while keeping password intact.
+  await randItem.getByRole('button', { name: '随机账号名', exact: true }).click()
+  const genUser2 = await randUserInput.inputValue()
+  assert.match(genUser2, /^u_[a-z0-9]{8}$/)
+  assert.notEqual(genUser2, genUser1)
+  assert.equal(await randPwdInput.inputValue(), genPwd1)
+
+  // Per-row「随机账密」regenerates BOTH username and password simultaneously.
+  await randItem.getByRole('button', { name: '随机账密', exact: true }).click()
+  const genUser3 = await randUserInput.inputValue()
+  const genPwd3 = await randPwdInput.inputValue()
+  assert.match(genUser3, /^u_[a-z0-9]{8}$/)
+  assert.notEqual(genUser3, genUser2)
+  assert.equal(genPwd3.length, 32)
+  assert.notEqual(genPwd3, genPwd1)
+
   await click('网站部署')
   await page.getByLabel('网站标题').fill('验证网站')
   await page.locator('.preview').getByText('验证网站').waitFor()
@@ -203,7 +232,7 @@ try {
   await click('证书管理')
   await click('核心管理')
   await click('代理与账号')
-  assert.equal(await page.getByLabel('用户名').inputValue(), 'alice')
+  assert.equal(await page.locator('.account-item').first().getByLabel('用户名').inputValue(), 'alice')
 
   // Verify BOTH Windows Ctrl+S and macOS Meta+S dispatch proxy apply() when on Proxy & Accounts page,
   // and auto-commit a typed-but-unadded extra domain + show immediate duplicate primary domain warning.
