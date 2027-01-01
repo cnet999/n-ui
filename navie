@@ -72,7 +72,9 @@ switch_access() {
     show_access
     return 0
   fi
+  chmod 0600 "$tmp"
   cp -p "$envfile" "$envfile.bak"
+  chmod 0600 "$envfile.bak"
   mv -- "$tmp" "$envfile"
   if ! systemctl restart navie.service || ! check_access; then
     cp -p "$envfile.bak" "$envfile"
@@ -102,6 +104,14 @@ case "${1:-help}" in
     read -rp "新管理员用户名（3–32 位，回车保持当前 $cur_user） " new_user
     IFS= read -rsp '新管理员口令（12–72 字节） ' pwd
     echo
+    if [[ -t 0 ]]; then
+      IFS= read -rsp '再次输入新管理员口令确认 ' pwd_confirm
+      echo
+      if [[ $pwd != "$pwd_confirm" ]]; then
+        echo '两次输入的管理员口令不一致，未作修改。' >&2
+        exit 1
+      fi
+    fi
     if [[ -n $new_user ]]; then
       printf '%s' "$pwd" | as_panel /usr/local/lib/navie/panel reset -u "$new_user"
     else

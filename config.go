@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -40,7 +41,11 @@ func active(a Account) bool {
 func match(p, s string) bool { return regexp.MustCompile("^(" + p + ")$").MatchString(s) }
 
 func domain(d string) bool {
-	return len(d) <= 253 && match("([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?[.])+([a-z]{2,63}|xn--[a-z0-9-]{2,59})", d)
+	lower := strings.ToLower(d)
+	if len(d) > 253 || lower == "localhost" || strings.HasSuffix(lower, ".localhost") {
+		return false
+	}
+	return match("([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?[.])+([a-z]{2,63}|xn--[a-z0-9-]{2,59})", d)
 }
 
 const maxConfigDomains = 10
@@ -92,34 +97,60 @@ func isLocalHost(host, proxyDomain string) bool {
 	return isLocalHostAny(host, []string{proxyDomain})
 }
 
-func isLocalHostAny(host string, proxyDomains []string) bool {
-	h := strings.ToLower(strings.Trim(host, "[]"))
-	if h == "" {
+func sameHostOrIP(a, b string) bool {
+	a = strings.ToLower(strings.TrimSuffix(strings.Trim(strings.TrimSpace(a), "[]"), "."))
+	b = strings.ToLower(strings.TrimSuffix(strings.Trim(strings.TrimSpace(b), "[]"), "."))
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
 		return true
 	}
-	if h == "localhost" {
+	ia, ea := netip.ParseAddr(a)
+	ib, eb := netip.ParseAddr(b)
+	return ea == nil && eb == nil && ia.Unmap() == ib.Unmap()
+}
+
+func extractAuthorityHost(authority string) string {
+	s := strings.TrimSpace(authority)
+	if s == "" {
+		return ""
+	}
+	if h, _, err := net.SplitHostPort(s); err == nil {
+		return strings.Trim(h, "[]")
+	}
+	return strings.Trim(s, "[]")
+}
+
+func isLocalHostAny(host string, proxyDomains []string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.Trim(host, "[]"), "."))
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") {
 		return true
 	}
 	for _, pd := range proxyDomains {
-		if pd != "" && strings.EqualFold(h, pd) {
+		if pd != "" && sameHostOrIP(h, pd) {
 			return true
 		}
 	}
-	if ip := net.ParseIP(h); ip != nil {
-		if ip.IsLoopback() || ip.IsUnspecified() {
+	if addr, err := netip.ParseAddr(h); err == nil {
+		u := addr.Unmap()
+		if u.IsLoopback() || u.IsUnspecified() {
 			return true
 		}
 		for _, localIP := range menuIPs() {
-			if lip := net.ParseIP(localIP); lip != nil && lip.Equal(ip) {
+			if lip, lErr := netip.ParseAddr(localIP); lErr == nil && lip.Unmap() == u {
 				return true
 			}
 		}
 	}
 	cfg := accessFromEnv()
-	if bindHost, _, err := net.SplitHostPort(cfg.addr); err == nil && bindHost != "" && strings.EqualFold(bindHost, h) {
+	if bindHost := extractAuthorityHost(cfg.addr); bindHost != "" && sameHostOrIP(bindHost, h) {
 		return true
 	}
-	if cfg.host != "" && strings.EqualFold(cfg.host, h) {
+	if cfg.host != "" && sameHostOrIP(cfg.host, h) {
+		return true
+	}
+	if proxyH := extractAuthorityHost(cfg.proxy); proxyH != "" && sameHostOrIP(proxyH, h) {
 		return true
 	}
 	return false
@@ -748,12 +779,19 @@ func applyWithPath(c Config, nextPath *string) (string, error) {
 	var re error
 	if prev != nil {
 		re = withSyncLock(func() error {
-			return atomic(conf, prev, 0640)
+			if err := atomic(conf, prev, 0640); err != nil {
+				return err
+			}
+			_, _, _ = syncCoreCaddyfileLocked(false, false)
+			return nil
 		})
 		if re == nil && live {
 			re = service("reload-or-restart")
 			if re == nil {
 				re = retryVerify(old, 5, time.Second)
+				if re != nil && old.Cert == "auto" && running() && tcpReachable(old.Port) && isTLSPendingErr(re) {
+					re = nil
+				}
 			}
 		}
 	} else {

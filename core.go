@@ -26,9 +26,23 @@ type Release struct {
 	}
 }
 
-func download(url string, max int64) ([]byte, error) {
-	client := http.Client{Timeout: 3 * time.Minute}
-	res, e := client.Get(url)
+func download(rawURL string, max int64) ([]byte, error) {
+	if !strings.HasPrefix(rawURL, "https://") {
+		return nil, errors.New("仅允许 HTTPS 下载来源")
+	}
+	client := http.Client{
+		Timeout: 3 * time.Minute,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("重定向次数过多")
+			}
+			if req.URL.Scheme != "https" {
+				return errors.New("拒绝非 HTTPS 重定向降级")
+			}
+			return nil
+		},
+	}
+	res, e := client.Get(rawURL)
 	if e != nil {
 		return nil, e
 	}

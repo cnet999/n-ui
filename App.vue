@@ -103,9 +103,20 @@ type ThemeMode = "auto" | "light" | "dark";
 
 const tabs = ["概览", "代理与账号", "网站部署", "证书管理", "核心管理", "面板设置"];
 const icons = [LayoutDashboard, Users, Globe2, ShieldCheck, Cpu, Settings];
-const isLoopbackHost = ["127.0.0.1", "localhost", "[::1]"].includes(
-  location.hostname,
-);
+function checkLoopbackHostname(raw: string): boolean {
+  const h = raw.trim().toLowerCase().replace(/\.$/, "");
+  return (
+    h === "localhost" ||
+    h.endsWith(".localhost") ||
+    h === "[::1]" ||
+    h === "::1" ||
+    /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/.test(
+      h,
+    )
+  );
+}
+
+const isLoopbackHost = checkLoopbackHostname(location.hostname);
 const plainRemote = location.protocol === "http:" && !isLoopbackHost;
 const isSecureContextUI = location.protocol === "https:";
 
@@ -351,17 +362,43 @@ const coreStatusText = computed(() => {
   return "未安装";
 });
 
+function isCoreOwnPort(portKey: string | number, isUDP = false): boolean {
+  if (!state.value?.running) return false;
+  const p = Number(portKey);
+  const cfgPort = Number(state.value.config?.Port);
+  if (!isUDP) {
+    return p === cfgPort || (p === 80 && state.value.config?.Cert === "auto");
+  }
+  return !!state.value.config?.QUIC && p === cfgPort;
+}
+
 const portSummary = computed(() => {
-  const tcp = Object.values(state.value?.ports || {}) as boolean[];
-  const udp = Object.values(state.value?.udpPorts || {}) as boolean[];
-  const all = [...tcp, ...udp];
-  const free = all.filter(Boolean).length;
-  return { free, total: all.length };
+  const tcpEntries = Object.entries(state.value?.ports || {}) as [
+    string,
+    boolean,
+  ][];
+  const udpEntries = Object.entries(state.value?.udpPorts || {}) as [
+    string,
+    boolean,
+  ][];
+  const total = tcpEntries.length + udpEntries.length;
+  const ready =
+    tcpEntries.filter(([p, free]) => free || isCoreOwnPort(p, false)).length +
+    udpEntries.filter(([p, free]) => free || isCoreOwnPort(p, true)).length;
+  return { free: ready, total };
 });
 
 // Actionable security & readiness checklist for Overview right column (100% real state)
 const readinessChecks = computed(() => {
   if (!state.value) return [];
+  const extraCnt = Array.isArray(state.value.config?.ExtraDomains)
+    ? state.value.config.ExtraDomains.length
+    : 0;
+  const domainLabel = state.value.config?.Domain
+    ? extraCnt > 0
+      ? `${state.value.config.Domain} 等 ${1 + extraCnt} 个域名`
+      : state.value.config.Domain
+    : "";
   return [
     {
       label: "代理核心已安装并运行",
@@ -378,8 +415,8 @@ const readinessChecks = computed(() => {
       label: "代理域名与有效账号",
       ok: !!state.value.config?.Domain && activeCount.value > 0,
       hint:
-        state.value.config?.Domain && activeCount.value > 0
-          ? `${state.value.config.Domain} · ${activeCount.value} 个有效账号`
+        domainLabel && activeCount.value > 0
+          ? `${domainLabel} · ${activeCount.value} 个有效账号`
           : "需配置域名并启用至少 1 个账号",
       action: "去配置",
       tab: 1,
@@ -454,6 +491,27 @@ const canSubmitCredentials = computed(() => {
     return false;
   return true;
 });
+
+const savedAccountIds = computed<Set<string>>(() => {
+  const src = state.value?.draft || state.value?.config;
+  const list: User[] = Array.isArray(src?.Accounts) ? src.Accounts : [];
+  return new Set(list.map((x) => x.ID || "").filter(Boolean));
+});
+
+function accountNameIssue(a: User, idx: number): string {
+  const name = (a.Name || "").trim();
+  if (!name) return "";
+  if (!/^[a-zA-Z0-9_.-]{1,64}$/.test(name)) {
+    return "用户名须为 1–64 位字母、数字、. _ -";
+  }
+  const list: User[] = Array.isArray(c.value?.Accounts) ? c.value.Accounts : [];
+  for (let j = 0; j < list.length; j++) {
+    if (j !== idx && (list[j]?.Name || "").trim() === name) {
+      return "该用户名与其他账号重复";
+    }
+  }
+  return "";
+}
 
 const duplicateExtraDomain = computed<string>(() => {
   const primary = (c.value?.Domain || "").trim().toLowerCase();
@@ -1105,6 +1163,26 @@ function apply() {
     );
     return;
   }
+  const accounts: User[] = Array.isArray(c.value.Accounts)
+    ? c.value.Accounts
+    : [];
+  for (let i = 0; i < accounts.length; i++) {
+    const a = accounts[i];
+    const name = (a.Name || "").trim();
+    if (!name) {
+      setFeedback(`请填写第 ${i + 1} 个代理账号的用户名（或点随机账号名生成）`, true);
+      return;
+    }
+    const issue = accountNameIssue(a, i);
+    if (issue) {
+      setFeedback(`账号 ${name}：${issue}`, true);
+      return;
+    }
+    if (!a.Password && !savedAccountIds.value.has(a.ID || "")) {
+      setFeedback(`新添加的账号 ${name} 请填写至少 12 位密码或点随机密码生成`, true);
+      return;
+    }
+  }
   if (
     c.value.Port === 443 &&
     !state.value.running &&
@@ -1226,16 +1304,13 @@ function parseExternalOrigin(raw: string): string | null {
     ) {
       return null;
     }
-    const host = parsed.hostname.toLowerCase();
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
     if (
       !host ||
-      host === "localhost" ||
+      checkLoopbackHostname(host) ||
       host === "0.0.0.0" ||
-      host === "[::1]" ||
-      host === "::1" ||
       host === "::" ||
-      host === "[::]" ||
-      /^127\./.test(host)
+      host === "[::]"
     ) {
       return null;
     }
@@ -1424,7 +1499,9 @@ function local(t: string) {
 
 function time(e: Event) {
   const s = (e.target as HTMLInputElement).value;
-  return s ? new Date(s).toISOString() : "";
+  if (!s) return "";
+  const d = new Date(s);
+  return Number.isNaN(+d) ? "" : d.toISOString();
 }
 
 function zip(e: Event, target?: DomainSite | null) {
@@ -1906,6 +1983,12 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                 <span v-if="state.config.Domain" class="mono-chip">
                   {{ state.config.Domain }}:{{ state.config.Port }}
                 </span>
+                <span
+                  v-if="state.config.ExtraDomains?.length"
+                  class="pill info"
+                >
+                  +{{ state.config.ExtraDomains.length }} 附加域名
+                </span>
                 <span class="pill muted">
                   {{ state.config.QUIC ? "HTTP/3 (QUIC)" : "HTTP/2" }}
                 </span>
@@ -1991,7 +2074,13 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                 <ShieldCheck class="kpi-ico" aria-hidden="true" />
                 <span class="kpi-title">TLS 证书到期</span>
                 <span class="kpi-meta" v-if="!Number.isNaN(days)">
-                  {{ days > 0 ? `剩余 ${days} 天` : "已过期" }}
+                  {{
+                    days > 0
+                      ? `剩余 ${days} 天`
+                      : days === 0
+                        ? "今日到期"
+                        : "已过期"
+                  }}
                 </span>
               </div>
               <div class="kpi-val">
@@ -2024,13 +2113,13 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
               </div>
               <div class="kpi-val">
                 <strong class="kpi-num">{{ portSummary.free }}</strong>
-                <span class="kpi-unit">/ {{ portSummary.total }} 可用</span>
+                <span class="kpi-unit">/ {{ portSummary.total }} 就绪</span>
               </div>
               <p class="kpi-note">
                 {{
                   portSummary.free === portSummary.total
-                    ? "关键监听端口均无冲突"
-                    : "存在已占用端口，请核对下方列表"
+                    ? "关键监听端口均无外部冲突"
+                    : "存在外部已占用端口，请核对下方列表"
                 }}
               </p>
             </div>
@@ -2079,8 +2168,21 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                     v-for="(ok, p) in state.ports"
                     :key="'tcp-' + p"
                     class="mono"
-                    :class="ok ? 'ok-tag' : 'bad-tag'"
-                    >{{ p }} {{ ok ? "可用" : "已占用" }}</b
+                    :class="
+                      ok
+                        ? 'ok-tag'
+                        : isCoreOwnPort(p, false)
+                          ? 'info-tag'
+                          : 'bad-tag'
+                    "
+                    >{{ p }}
+                    {{
+                      ok
+                        ? "可用"
+                        : isCoreOwnPort(p, false)
+                          ? "监听中"
+                          : "已占用"
+                    }}</b
                   >
                 </div>
               </div>
@@ -2091,8 +2193,21 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                     v-for="(ok, p) in state.udpPorts"
                     :key="'udp-' + p"
                     class="mono"
-                    :class="ok ? 'ok-tag' : 'bad-tag'"
-                    >{{ p }} {{ ok ? "可用" : "已占用" }}</b
+                    :class="
+                      ok
+                        ? 'ok-tag'
+                        : isCoreOwnPort(p, true)
+                          ? 'info-tag'
+                          : 'bad-tag'
+                    "
+                    >{{ p }}
+                    {{
+                      ok
+                        ? "可用"
+                        : isCoreOwnPort(p, true)
+                          ? "监听中"
+                          : "已占用"
+                    }}</b
                   >
                 </div>
               </div>
@@ -2175,24 +2290,25 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
               /></label>
             </div>
 
-            <div class="extra-domains-box">
-              <label
-                >附加域名（可选，最多 9 个，可分别配置不同伪装网站）
-                <div class="row input-group">
-                  <input
-                    v-model.trim="extraDomainInput"
-                    placeholder="node2.example.org"
-                    @keydown.enter.prevent="addExtraDomain"
-                  />
-                  <button
-                    type="button"
-                    :disabled="!extraDomainInput.trim()"
-                    @click="addExtraDomain"
-                  >
-                    <Plus aria-hidden="true" />添加域名
-                  </button>
-                </div>
-              </label>
+            <div class="extra-domains-box field-cell">
+              <label for="extra-domain-input"
+                >附加域名（可选，最多 9 个，可分别配置不同伪装网站）</label
+              >
+              <div class="row input-group">
+                <input
+                  id="extra-domain-input"
+                  v-model.trim="extraDomainInput"
+                  placeholder="node2.example.org"
+                  @keydown.enter.prevent="addExtraDomain"
+                />
+                <button
+                  type="button"
+                  :disabled="!extraDomainInput.trim()"
+                  @click="addExtraDomain"
+                >
+                  <Plus aria-hidden="true" />添加域名
+                </button>
+              </div>
               <div v-if="c.ExtraDomains?.length" class="domain-chips">
                 <div
                   v-for="(ed, idx) in c.ExtraDomains as DomainSite[]"
@@ -2351,6 +2467,7 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                         :id="'acct-user-' + rowKey(a)"
                         class="mono"
                         v-model.trim="a.Name"
+                        :class="{ 'is-invalid': !!accountNameIssue(a, i) }"
                         placeholder="输入或点右侧随机生成"
                       />
                       <button
@@ -2373,16 +2490,24 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                         <Shuffle aria-hidden="true" />
                       </button>
                     </div>
+                    <span
+                      v-if="accountNameIssue(a, i)"
+                      class="field-msg bad"
+                      >{{ accountNameIssue(a, i) }}</span
+                    >
                   </div>
                   <label
                     >备注（可选）<input
                       v-model.trim="a.Remark"
                       placeholder="如：手机 / 家用"
                   /></label>
-                  <label
-                    >密码 · 至少 12 位
+                  <div class="field-cell">
+                    <label :for="'acct-pwd-' + rowKey(a)"
+                      >密码 · 至少 12 位</label
+                    >
                     <div class="row input-group">
                       <input
+                        :id="'acct-pwd-' + rowKey(a)"
                         :type="shown[rowKey(a)] ? 'text' : 'password'"
                         class="mono"
                         v-model="a.Password"
@@ -2422,11 +2547,12 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                         <Shuffle aria-hidden="true" />
                       </button>
                     </div>
-                  </label>
+                  </div>
                   <label
                     >到期时间<input
                       type="datetime-local"
                       :value="local(a.Expires)"
+                      @input="a.Expires = time($event)"
                       @change="a.Expires = time($event)"
                   /></label>
                 </div>
@@ -2681,10 +2807,13 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                     </div>
                     <div class="share-info">
                       <template v-if="exportBox.needOrigin">
-                        <label
-                          >外部面板 HTTPS 地址（用于 sing-box 扫码导入）
+                        <div class="field-cell" style="margin: 0 0 10px">
+                          <label :for="'sb-origin-' + rowKey(a)"
+                            >外部面板 HTTPS 地址（用于 sing-box 扫码导入）</label
+                          >
                           <div class="row input-group">
                             <input
+                              :id="'sb-origin-' + rowKey(a)"
                               type="url"
                               class="mono"
                               v-model.trim="exportBox.originInput"
@@ -2698,7 +2827,7 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                               生成二维码
                             </button>
                           </div>
-                        </label>
+                        </div>
                         <p class="hint">
                           官方 sing-box 客户端（1.13+）扫码需通过外部 HTTPS 地址拉取远程配置；下方的 JSON 下载与复制无需外部地址，可离线直接使用。
                         </p>
@@ -3306,10 +3435,11 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                     >用户名须为 3–32 位字母、数字、. _ -</span
                   >
                 </label>
-                <label>
-                  当前登录密码（必填验证）
+                <div class="field-cell">
+                  <label for="cred-cur-pwd">当前登录密码（必填验证）</label>
                   <div class="row input-group">
                     <input
+                      id="cred-cur-pwd"
                       :type="credPwdShown ? 'text' : 'password'"
                       autocomplete="current-password"
                       v-model="currentPwd"
@@ -3326,7 +3456,7 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                       <Eye v-else aria-hidden="true" />
                     </button>
                   </div>
-                </label>
+                </div>
                 <label>
                   新登录密码 · 12–72 字节（留空仅修改用户名）
                   <input
@@ -3455,10 +3585,11 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                     />
                   </svg>
                   <div class="share-info">
-                    <label
-                      >手动输入密钥（Base32）
+                    <div class="field-cell" style="margin: 0 0 10px">
+                      <label for="totp-secret-box">手动输入密钥（Base32）</label>
                       <div class="row input-group">
                         <input
+                          id="totp-secret-box"
                           type="text"
                           class="mono"
                           :value="totpSetup.secret"
@@ -3471,7 +3602,7 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                           <Copy aria-hidden="true" />复制
                         </button>
                       </div>
-                    </label>
+                    </div>
                     <label
                       >输入验证器显示的 6 位验证码<input
                         type="text"

@@ -507,11 +507,13 @@ func backupDigest(cfg Config, panelPath string) string {
 }
 
 func exportBackup() (BackupPayload, error) {
+	lock.Lock()
 	c, err := current()
+	pp := getPanelPath()
+	lock.Unlock()
 	if err != nil {
 		return BackupPayload{}, err
 	}
-	pp := getPanelPath()
 	return BackupPayload{
 		Format:     "navie-backup",
 		Version:    strings.TrimSpace(panelVersion),

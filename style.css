@@ -300,13 +300,18 @@ input[type="checkbox"].switch:checked::after {
   transform: translateX(16px);
 }
 
-label {
+label,
+.field-cell {
   display: block;
   font-size: 13.5px;
   font-weight: 600;
   color: var(--ink-2);
   margin: 14px 0;
   min-width: 0;
+}
+
+.field-cell > label {
+  margin: 0;
 }
 
 .field-msg {
@@ -1022,9 +1027,10 @@ section,
 }
 
 .pill.info,
-.pill-lg.info {
-  background: var(--info-bg);
-  color: var(--info-fg);
+.pill-lg.info,
+.info-tag {
+  background: var(--info-bg) !important;
+  color: var(--info-fg) !important;
 }
 
 .pill.muted,

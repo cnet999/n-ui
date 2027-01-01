@@ -203,7 +203,11 @@ func certificate(r *http.Request) (any, error) {
 		Chain   string
 		Key     string
 	}
-	if json.NewDecoder(r.Body).Decode(&in) != nil {
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return nil, maxErr
+		}
 		return nil, errors.New("请求格式无效")
 	}
 	domains, err := parseRequestDomains(in.Domain, in.Domains)
@@ -250,8 +254,10 @@ func checkPluginOption(script []byte, key string) bool {
 	return optLine.Match(script) || confRef.Match(script)
 }
 
+var reSavedAcmeSecret = regexp.MustCompile(`(SAVED_[A-Za-z0-9_]+\s*=\s*)('[^']*'|"[^"]*"|\S+)`)
+
 func sanitizeOutput(out string, creds map[string]string) string {
-	s := out
+	s := reSavedAcmeSecret.ReplaceAllString(out, "${1}'***'")
 	for _, v := range creds {
 		if len(v) >= 4 {
 			s = strings.ReplaceAll(s, v, "***")
@@ -416,7 +422,11 @@ func scrubAcmeAccountConf(home string, dropKeys []string) error {
 
 func startDNS(r *http.Request) (any, error) {
 	var in dnsReq
-	if json.NewDecoder(r.Body).Decode(&in) != nil {
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return nil, maxErr
+		}
 		return nil, errors.New("请求格式无效")
 	}
 	domains, err := parseRequestDomains(in.Domain, in.Domains)
@@ -519,7 +529,7 @@ func issueDNS(home, plugin string, in dnsReq, env []string, update func(string))
 	if update != nil {
 		update("正在安装并校验签发的证书…")
 	}
-	c, e := dnsCertPaths(domains[0])
+	c, e := dnsCertPaths(mainDomain)
 	if e != nil {
 		return nil, e
 	}

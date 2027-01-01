@@ -68,8 +68,10 @@ install -m 0644 navie*.service navie*.timer /etc/systemd/system/
 access_state=existing
 if [[ ! -f /etc/navie/panel.env ]]; then
   access_state=new
+  install -m 0600 /dev/null /etc/navie/panel.env
   echo 'NAVIE_ADDR=127.0.0.1:7891' > /etc/navie/panel.env
 fi
+chmod 0600 /etc/navie/panel.env
 cat > /etc/sudoers.d/navie.tmp << 'EOF'
 navie ALL=(root) NOPASSWD: /usr/bin/systemctl start navie-core.service, /usr/bin/systemctl stop navie-core.service, /usr/bin/systemctl restart navie-core.service, /usr/bin/systemctl reload navie-core.service, /usr/bin/systemctl reload-or-restart navie-core.service, /usr/bin/systemctl start navie-check.service, /usr/bin/systemctl start navie-inspect.service, /usr/bin/systemctl start navie-validate.service
 EOF

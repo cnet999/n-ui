@@ -1,4 +1,4 @@
-# n-ui (navie) 1.12.0
+# n-ui (navie) 1.13.0
 
 适用于启用 `systemd` 的 **Debian / Ubuntu** 服务器，支持 **AMD64** 与 **ARM64**。
 
@@ -21,7 +21,7 @@ apt-get update && apt-get install -y ca-certificates curl
 ### 2. 一键安装 / 升级
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/cnet999/n-ui/v1.12.0/deploy.sh | bash
+curl -fsSL https://raw.githubusercontent.com/cnet999/n-ui/v1.13.0/deploy.sh | bash
 ```
 
 安装脚本会自动识别架构、校验发布包 SHA-256、按需检查系统依赖（依赖已齐备时跳过 `apt-get update` 直接完成升级，且在使用 `sudo` 时保留常见网络环境变量）、创建独立隔离账号（`navie` 与 `navie-core`）、安装 `n-ui` 快捷管理菜单并注册 systemd 服务。

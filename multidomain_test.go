@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -814,5 +815,196 @@ func TestSystemdIsolationAndScriptChecksums(t *testing.T) {
 		!strings.Contains(ns, "sha256sum -c -") ||
 		!strings.Contains(ns, "--proto '=https'") {
 		t.Fatalf("navie script missing acme.sh SHA-256 verification or HTTPS proto enforcement")
+	}
+}
+
+func TestSameOriginAPIGuardAndReferrerPolicy(t *testing.T) {
+	fixture(t)
+	prev := local
+	local = true
+	t.Cleanup(func() { local = prev })
+	if err := resetAdminCLI("admin", []byte("origin-guard-pass-123")); err != nil {
+		t.Fatal(err)
+	}
+	h := routes()
+
+	// HTML response includes Referrer-Policy: no-referrer.
+	gw := httptest.NewRecorder()
+	h.ServeHTTP(gw, httptest.NewRequest("GET", "http://127.0.0.1:7891/", nil))
+	if gw.Code != 200 || gw.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("expected Referrer-Policy=no-referrer on HTML, got %d %q", gw.Code, gw.Header().Get("Referrer-Policy"))
+	}
+
+	// Cross-site and sibling same-site Sec-Fetch-Site headers MUST be rejected with 403 even with X-Navie: 1!
+	for _, badSFS := range []string{"cross-site", "same-site"} {
+		req := httptest.NewRequest("POST", "http://panel.example.org/api/login", strings.NewReader(`{"Username":"admin","Password":"origin-guard-pass-123"}`))
+		req.Host = "panel.example.org"
+		req.Header.Set("X-Navie", "1")
+		req.Header.Set("Sec-Fetch-Site", badSFS)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != 403 {
+			t.Fatalf("expected 403 for Sec-Fetch-Site=%s, got %d", badSFS, w.Code)
+		}
+	}
+
+	// Mismatched sibling-subdomain Origin MUST be rejected with 403!
+	for _, badOrigin := range []string{"https://node1.example.org", "null", "https://panel.example.org:9443"} {
+		req := httptest.NewRequest("POST", "http://panel.example.org/api/login", strings.NewReader(`{"Username":"admin","Password":"origin-guard-pass-123"}`))
+		req.Host = "panel.example.org"
+		req.Header.Set("X-Navie", "1")
+		req.Header.Set("Origin", badOrigin)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != 403 {
+			t.Fatalf("expected 403 for mismatched Origin=%q against Host=panel.example.org, got %d", badOrigin, w.Code)
+		}
+	}
+
+	// Matching Origin + Sec-Fetch-Site: same-origin succeeds (including Lucky target-Host rewrite to 127.0.0.1:7891).
+	for _, tc := range []struct {
+		host, origin string
+	}{
+		{"panel.example.org", "https://panel.example.org"},
+		{"panel.example.org:443", "https://panel.example.org"},
+		{"127.0.0.1:7891", "https://panel.example.org:8888"},
+	} {
+		req := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/login", strings.NewReader(`{"Username":"admin","Password":"origin-guard-pass-123"}`))
+		req.Host = tc.host
+		req.Header.Set("X-Navie", "1")
+		req.Header.Set("Origin", tc.origin)
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != 200 {
+			t.Fatalf("expected 200 for valid same-origin (%s / %s), got %d %s", tc.host, tc.origin, w.Code, w.Body.String())
+		}
+	}
+
+	// Direct HTTP IP mode (local=false, r.TLS=nil): https:// Origin rejected and valid http:// Origin never sets Secure=true.
+	local = false
+	t.Setenv("NAVIE_HOST", "10.2.3.4")
+	badHTTPSOrigin := httptest.NewRequest("POST", "http://10.2.3.4:7891/api/login", strings.NewReader(`{"Username":"admin","Password":"origin-guard-pass-123"}`))
+	badHTTPSOrigin.Host = "10.2.3.4:7891"
+	badHTTPSOrigin.Header.Set("X-Navie", "1")
+	badHTTPSOrigin.Header.Set("Origin", "https://10.2.3.4:7891")
+	wBadScheme := httptest.NewRecorder()
+	h.ServeHTTP(wBadScheme, badHTTPSOrigin)
+	if wBadScheme.Code != 403 {
+		t.Fatalf("expected 403 for https Origin on plain HTTP IP listener, got %d", wBadScheme.Code)
+	}
+
+	okHTTPOrigin := httptest.NewRequest("POST", "http://10.2.3.4:7891/api/login", strings.NewReader(`{"Username":"admin","Password":"origin-guard-pass-123"}`))
+	okHTTPOrigin.Host = "10.2.3.4:7891"
+	okHTTPOrigin.Header.Set("X-Navie", "1")
+	okHTTPOrigin.Header.Set("Origin", "http://10.2.3.4:7891")
+	wOKHTTP := httptest.NewRecorder()
+	h.ServeHTTP(wOKHTTP, okHTTPOrigin)
+	if wOKHTTP.Code != 200 || len(wOKHTTP.Result().Cookies()) != 1 || wOKHTTP.Result().Cookies()[0].Secure {
+		t.Fatalf("plain HTTP IP login failed or wrongly set Secure cookie: %d %+v", wOKHTTP.Code, wOKHTTP.Result().Cookies())
+	}
+}
+
+func TestLocalhostSubdomainAndProxyHostUpstreamLoopbackBlocked(t *testing.T) {
+	if domain("localhost") || domain("a.localhost") || domain("sub.panel.LOCALHOST") {
+		t.Fatal("*.localhost must be rejected as a public proxy domain")
+	}
+	t.Setenv("NAVIE_PROXY_HOST", "panel.example.org:8888")
+	for _, blocked := range []string{
+		"http://a.localhost:7891",
+		"http://sub.a.localhost:443",
+		"http://[::ffff:127.0.0.1]:7891",
+		"http://panel.example.org:7891",
+		"https://panel.example.org:443",
+	} {
+		if err := validateUpstreamForDomains(blocked, []string{"node1.example.org"}, 443); err == nil {
+			t.Fatalf("expected upstream %q blocked by loopback/panel guard", blocked)
+		}
+	}
+	for _, badOrigin := range []string{
+		"https://a.localhost:8443",
+		"https://bad_host_name:8443",
+		"https://singlelabel:8443",
+	} {
+		if got, err := validateExternalOrigin(badOrigin); err == nil {
+			t.Fatalf("expected external origin %q rejected, got %q", badOrigin, got)
+		}
+	}
+}
+
+func TestBundleUploadNonBlockingAndRollbackExpirySync(t *testing.T) {
+	fixture(t)
+	local = true
+	origService, origRunning, origHealth, origVerify, origFree, origUDP := service, running, health, verify, portFree, udpPortFree
+	defer func() {
+		service, running, health, verify, portFree, udpPortFree = origService, origRunning, origHealth, origVerify, origFree, origUDP
+	}()
+	if err := resetAdminCLI("admin", []byte("bundle-nonblock-123")); err != nil {
+		t.Fatal(err)
+	}
+	h := routes()
+	lw := httptest.NewRecorder()
+	lreq := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/login", strings.NewReader(`{"Username":"admin","Password":"bundle-nonblock-123"}`))
+	lreq.Header.Set("X-Navie", "1")
+	h.ServeHTTP(lw, lreq)
+	cookie := lw.Result().Cookies()[0]
+
+	// 1) Holding global `lock` must NOT block /api/bundle?type=html with 409!
+	lock.Lock()
+	breq := httptest.NewRequest("POST", "http://127.0.0.1:7891/api/bundle?type=html", strings.NewReader("<!doctype html><h1>Fast Upload</h1>"))
+	breq.Header.Set("X-Navie", "1")
+	breq.AddCookie(cookie)
+	bw := httptest.NewRecorder()
+	h.ServeHTTP(bw, breq)
+	lock.Unlock()
+	if bw.Code != 200 {
+		t.Fatalf("expected /api/bundle to succeed without contending on global lock, got %d %s", bw.Code, bw.Body.String())
+	}
+
+	// 2) Failed apply() rollback MUST strip accounts that expired while apply was running!
+	_ = os.Mkdir("core", 0750)
+	_ = atomic("core/caddy", []byte("bin"), 0750)
+	oldCfg, _ := current()
+	oldCfg.Domain = "rollback.example.org"
+	oldCfg.Accounts = []Account{
+		{ID: "exp1", Name: "expiring_user", Password: "expiring-password-123", Enabled: true},
+		{ID: "act1", Name: "active_user", Password: "active-password-1234", Enabled: true},
+	}
+	siteID, err := publish(oldCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = atomic(conf, render(oldCfg, siteID), 0640)
+	// Mark expiring_user as expired in committed DB config right before a failing apply runs.
+	oldCfg.Accounts[0].Expires = time.Now().Add(-time.Minute).Format(time.RFC3339)
+	rawOld, _ := json.Marshal(oldCfg)
+	if err := commitConfig(rawOld, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	running = func() bool { return true }
+	portFree = func(int) bool { return true }
+	udpPortFree = func(int) bool { return true }
+	service = func(string) error { return nil }
+	verify = func(Config) error { return nil }
+	health = func(Config) error { return errors.New("upstream probe 502") }
+
+	nextCfg := oldCfg
+	nextCfg.Title = "Failing Change"
+	if _, err := apply(nextCfg); err == nil {
+		t.Fatal("expected apply to fail and roll back")
+	}
+	rolledBack, _ := os.ReadFile(conf)
+	if strings.Contains(string(rolledBack), "expiring_user") || !strings.Contains(string(rolledBack), "active_user") {
+		t.Fatalf("rollback revived expired account or lost active account:\n%s", string(rolledBack))
+	}
+
+	// 3) Verify download() rejects plaintext HTTP URLs and sanitizeOutput masks SAVED_* lines.
+	if _, err := download("http://example.com/file", 1024); err == nil {
+		t.Fatal("download must reject non-HTTPS URLs")
+	}
+	masked := sanitizeOutput("SAVED_CF_Token='secret-token-value'\nDone", nil)
+	if strings.Contains(masked, "secret-token-value") {
+		t.Fatalf("sanitizeOutput leaked SAVED_CF_Token: %s", masked)
 	}
 }

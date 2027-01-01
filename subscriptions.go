@@ -183,12 +183,16 @@ func validateExternalOrigin(raw string) (string, error) {
 		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
 		return "", errors.New("请输入完整外部 HTTPS 地址，例如 https://panel.example.org:8888")
 	}
-	host := strings.ToLower(u.Hostname())
-	if host == "" || host == "localhost" {
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return "", errors.New("外部面板地址不能使用本机回环地址，请填写客户端可访问的 HTTPS 域名或地址")
 	}
-	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsUnspecified()) {
-		return "", errors.New("外部面板地址不能使用本机回环地址，请填写客户端可访问的 HTTPS 域名或地址")
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsUnspecified() {
+			return "", errors.New("外部面板地址不能使用本机回环地址，请填写客户端可访问的 HTTPS 域名或地址")
+		}
+	} else if !domain(host) {
+		return "", errors.New("外部面板地址域名或 IP 无效")
 	}
 	if p := u.Port(); p != "" && !validPort(p, 1) {
 		return "", errors.New("外部面板地址端口无效")

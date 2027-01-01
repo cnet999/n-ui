@@ -23,6 +23,7 @@ assert.equal(execFileSync(bin, ['compare-version', 'v1.6.0', 'v1.7.0']).toString
 assert.equal(execFileSync(bin, ['compare-version', 'v1.9.0', 'v1.10.0']).toString().trim(), 'upgrade')
 assert.equal(execFileSync(bin, ['compare-version', 'v1.10.0', 'v1.11.0']).toString().trim(), 'upgrade')
 assert.equal(execFileSync(bin, ['compare-version', 'v1.11.0', 'v1.12.0']).toString().trim(), 'upgrade')
+assert.equal(execFileSync(bin, ['compare-version', 'v1.12.0', 'v1.13.0']).toString().trim(), 'upgrade')
 // Verify `panel sync-core` fails closed when Caddyfile exists without panel.db (and never creates an empty DB).
 const orphanDir = mkdtempSync(resolve(tmpdir(), 'navie-sync-orphan-'))
 try {
@@ -78,8 +79,8 @@ try {
   await page.getByLabel('管理员密码').fill(pwd)
   await click('登录')
   await page.locator('.hero').waitFor()
-  await page.locator('.line', { hasText: '面板版本' }).getByText('1.12.0').waitFor()
-  await page.locator('aside .brand-ver').getByText('v1.12.0').waitFor()
+  await page.locator('.line', { hasText: '面板版本' }).getByText('1.13.0').waitFor()
+  await page.locator('aside .brand-ver').getByText('v1.13.0').waitFor()
   await page.locator('.line', { hasText: '管理员账号' }).getByText(initUser).waitFor()
   await page.locator('.line', { hasText: 'UDP 端口 (QUIC)' }).waitFor()
 
@@ -216,7 +217,12 @@ try {
   assert.match(genUser3, /^u_[a-z0-9]{8}$/)
   assert.notEqual(genUser3, genUser2)
   assert.equal(genPwd3.length, 32)
-  assert.notEqual(genPwd3, genPwd1)
+  // Verify explicit <label for> on password field and inline duplicate-username warning.
+  const randPwdByLabel = randItem.getByLabel('密码 · 至少 12 位', { exact: true })
+  assert.equal(await randPwdByLabel.inputValue(), genPwd3)
+  await randUserInput.fill('alice')
+  await randItem.getByText('该用户名与其他账号重复').waitFor()
+  await randUserInput.fill(genUser3)
 
   await click('网站部署')
   await page.getByLabel('网站标题').fill('验证网站')

@@ -639,7 +639,7 @@ func main() {
 	tlsConfig, err := cfg.transport(false)
 	must(err)
 	local = cfg.loopback()
-	server := http.Server{Addr: cfg.addr, Handler: routes(), TLSConfig: tlsConfig, ReadHeaderTimeout: 8 * time.Second, ReadTimeout: 3 * time.Minute, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384}
+	server := http.Server{Addr: cfg.addr, Handler: routes(), TLSConfig: tlsConfig, ReadHeaderTimeout: 8 * time.Second, ReadTimeout: 3 * time.Minute, WriteTimeout: 3 * time.Minute, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384}
 	go scheduler()
 	log.Print("navie ", cfg.addr)
 	if server.TLSConfig != nil {
@@ -678,10 +678,10 @@ func requestIsHTTPS(r *http.Request) bool {
 	if r.TLS != nil || proxyHost(r.Host) {
 		return true
 	}
-	if strings.HasPrefix(strings.ToLower(r.Header.Get("Origin")), "https://") {
-		return true
-	}
 	if local {
+		if strings.HasPrefix(strings.ToLower(r.Header.Get("Origin")), "https://") {
+			return true
+		}
 		if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
 			return true
 		}
@@ -690,6 +690,65 @@ func requestIsHTTPS(r *http.Request) bool {
 		}
 	}
 	return false
+}
+
+func hostIsLoopback(authority string) bool {
+	h, ok := parseValidHost(authority)
+	if !ok {
+		return false
+	}
+	lower := strings.ToLower(h)
+	if lower == "localhost" || strings.HasSuffix(lower, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+func normalizeOriginAuthority(scheme, authority string) string {
+	s := strings.TrimSpace(authority)
+	if s == "" {
+		return ""
+	}
+	host, port, err := net.SplitHostPort(s)
+	if err != nil {
+		host = strings.Trim(s, "[]")
+		port = ""
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		host = ip.String()
+	} else {
+		host = strings.ToLower(host)
+	}
+	if port == "" || (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		return host
+	}
+	return net.JoinHostPort(host, port)
+}
+
+func sameOriginAPIRequest(r *http.Request) bool {
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" && sfs != "none" {
+		return false
+	}
+	orig := strings.TrimSpace(r.Header.Get("Origin"))
+	if orig == "" {
+		return true
+	}
+	if orig == "null" {
+		return false
+	}
+	u, err := url.Parse(orig)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	if !local && r.TLS == nil && u.Scheme != "http" {
+		return false
+	}
+	if local && hostIsLoopback(r.Host) && os.Getenv("NAVIE_PROXY_HOST") == "" {
+		_, ok := parseValidHost(u.Host)
+		return ok
+	}
+	return normalizeOriginAuthority(u.Scheme, u.Host) == normalizeOriginAuthority(u.Scheme, r.Host)
 }
 
 func currentCookiePath() string {
@@ -1238,6 +1297,7 @@ func routes() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 		if !allowedHost(r.Host) {
 			http.Error(w, "Host 未获允许。请检查面板访问地址或反向代理的 Host 设置。", http.StatusForbidden)
@@ -1267,7 +1327,7 @@ func routes() http.Handler {
 			static.ServeHTTP(w, r)
 			return
 		}
-		if r.Method != "POST" || r.Header.Get("X-Navie") != "1" {
+		if r.Method != "POST" || r.Header.Get("X-Navie") != "1" || !sameOriginAPIRequest(r) {
 			http.Error(w, "禁止访问", 403)
 			return
 		}
@@ -1318,9 +1378,9 @@ func routes() http.Handler {
 			case "logout":
 				recordAudit(clientKey(r), "logout", true, "退出登录")
 			case "state", "task", "releases", "export", "password", "credentials", "dns", "install",
-				"audit", "backup", "totp/setup", "totp/enable", "totp/disable":
+				"audit", "backup", "totp/setup", "totp/enable", "totp/disable", "bundle", "cert":
 				result, err = action(op, sid, w, r)
-				if op == "password" || op == "credentials" || op == "settings/path" || op == "totp/enable" || op == "totp/disable" || op == "backup" || op == "draft/discard" {
+				if op == "password" || op == "credentials" || op == "totp/enable" || op == "totp/disable" || op == "backup" || op == "bundle" || op == "cert" {
 					setLast(op, err)
 				}
 			default:
@@ -1415,8 +1475,8 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 		return subscriptionPath(r.URL.Query().Get("id"), op == "subscription/reset")
 	case "draft/discard":
 		var input struct{ Revision string }
-		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-			return nil, err
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&input); err != nil {
+			return nil, readLimitedError(err)
 		}
 		v, err := revision()
 		if err != nil {
