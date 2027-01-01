@@ -50,8 +50,16 @@ func domain(d string) bool {
 
 const maxConfigDomains = 10
 
+func validTLSMin(v string) bool {
+	return v == "" || v == "tls1.2" || v == "tls1.3"
+}
+
 func normalizeConfigDomains(c *Config) {
 	c.Domain = strings.ToLower(strings.TrimSpace(c.Domain))
+	c.TLSMin = strings.ToLower(strings.TrimSpace(c.TLSMin))
+	if c.TLSMin == "tls1.2" {
+		c.TLSMin = ""
+	}
 	if len(c.ExtraDomains) == 0 {
 		c.ExtraDomains = nil
 		return
@@ -233,6 +241,9 @@ func validate(c Config) error {
 	} else {
 		return errors.New("证书类型无效")
 	}
+	if !validTLSMin(c.TLSMin) {
+		return errors.New("TLS 协议版本无效（仅支持 TLS 1.2+1.3 或仅 TLS 1.3）")
+	}
 	switch c.Mode {
 	case "template":
 		if !match("studio|journal", c.Site) || len(c.Title) > 200 || len(c.Description) > 5000 {
@@ -325,7 +336,13 @@ func renderWithSites(c Config, site string, extraSites map[string]string) []byte
 		addrs = append(addrs, fmt.Sprintf("%s:%d", d, c.Port))
 	}
 	fmt.Fprintf(&b, "%s {\n", strings.Join(addrs, ", "))
-	if c.Cert == "file" {
+	if c.TLSMin == "tls1.3" {
+		if c.Cert == "file" {
+			fmt.Fprintf(&b, " tls %s %s {\n  protocols tls1.3 tls1.3\n }\n", c.Chain, c.Key)
+		} else {
+			fmt.Fprintln(&b, " tls {\n  protocols tls1.3 tls1.3\n }")
+		}
+	} else if c.Cert == "file" {
 		fmt.Fprintf(&b, " tls %s %s\n", c.Chain, c.Key)
 	}
 	fmt.Fprintln(&b, " route {")
@@ -564,7 +581,11 @@ func probeTLSConfigForHost(c Config, host string) *tls.Config {
 			pool.AppendCertsFromPEM(pemData)
 		}
 	}
-	return &tls.Config{ServerName: host, RootCAs: pool}
+	minVer := uint16(tls.VersionTLS12)
+	if strings.EqualFold(strings.TrimSpace(c.TLSMin), "tls1.3") {
+		minVer = tls.VersionTLS13
+	}
+	return &tls.Config{ServerName: host, RootCAs: pool, MinVersion: minVer}
 }
 
 func probeHost(c Config, host, mode string) error {
@@ -931,6 +952,9 @@ func syncCoreCaddyfileLocked(fullCheck, markReload bool) (changed bool, prev []b
 	}
 	if !domain(c.Domain) || c.Port < 1 || c.Port > 65535 || c.Port == 80 {
 		return false, nil, errors.New("配置中的域名或端口无效，已阻止更新核心配置")
+	}
+	if !validTLSMin(c.TLSMin) {
+		return false, nil, errors.New("配置中的 TLS 协议版本无效，已阻止更新核心配置")
 	}
 	allDomains := configDomains(c)
 	existingPrimary, existingExtras := extractSiteIDs(data)

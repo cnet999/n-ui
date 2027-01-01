@@ -24,6 +24,7 @@ assert.equal(execFileSync(bin, ['compare-version', 'v1.9.0', 'v1.10.0']).toStrin
 assert.equal(execFileSync(bin, ['compare-version', 'v1.10.0', 'v1.11.0']).toString().trim(), 'upgrade')
 assert.equal(execFileSync(bin, ['compare-version', 'v1.11.0', 'v1.12.0']).toString().trim(), 'upgrade')
 assert.equal(execFileSync(bin, ['compare-version', 'v1.12.0', 'v1.13.0']).toString().trim(), 'upgrade')
+assert.equal(execFileSync(bin, ['compare-version', 'v1.13.0', 'v1.14.0']).toString().trim(), 'upgrade')
 // Verify `panel sync-core` fails closed when Caddyfile exists without panel.db (and never creates an empty DB).
 const orphanDir = mkdtempSync(resolve(tmpdir(), 'navie-sync-orphan-'))
 try {
@@ -79,8 +80,9 @@ try {
   await page.getByLabel('管理员密码').fill(pwd)
   await click('登录')
   await page.locator('.hero').waitFor()
-  await page.locator('.line', { hasText: '面板版本' }).getByText('1.13.0').waitFor()
-  await page.locator('aside .brand-ver').getByText('v1.13.0').waitFor()
+  await page.locator('.line', { hasText: '面板版本' }).getByText('1.14.0').waitFor()
+  await page.locator('aside .brand-ver').getByText('v1.14.0').waitFor()
+  await page.locator('.line', { hasText: 'TLS 握手协议' }).getByText('TLS 1.2 + TLS 1.3').waitFor()
   await page.locator('.line', { hasText: '管理员账号' }).getByText(initUser).waitFor()
   await page.locator('.line', { hasText: 'UDP 端口 (QUIC)' }).waitFor()
 
@@ -177,9 +179,13 @@ try {
   const rootResp = await page.request.get('http://127.0.0.1:17891/')
   assert.equal(rootResp.status(), 404)
 
-  // Test Proxy & Accounts + QUIC toggle + password visibility + Ctrl+S / Meta+S on Proxy page.
+  // Test Proxy & Accounts + TLS protocol version + QUIC toggle + password visibility + Ctrl+S / Meta+S on Proxy page.
   await click('代理与账号')
   await page.getByPlaceholder('site.example.com').fill('Example.ORG')
+  const tlsSelectProxy = page.getByLabel('TLS 握手协议版本')
+  assert.equal(await tlsSelectProxy.inputValue(), 'tls1.2')
+  await tlsSelectProxy.selectOption('tls1.3')
+  assert.equal(await tlsSelectProxy.inputValue(), 'tls1.3')
   const quicCheckbox = page.getByLabel(/启用 HTTP\/3 \(QUIC\)/)
   assert.equal(await quicCheckbox.isChecked(), true)
   await click('添加账号')
@@ -236,6 +242,8 @@ try {
   await page.getByText('已暂存 landing.html，请保存并应用').waitFor()
   await click('内置模板')
   await click('证书管理')
+  assert.equal(await page.getByLabel('TLS 握手协议版本').inputValue(), 'tls1.3')
+  await page.getByText('退出码 0').waitFor()
   await click('核心管理')
   await click('代理与账号')
   assert.equal(await page.locator('.account-item').first().getByLabel('用户名').inputValue(), 'alice')

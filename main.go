@@ -372,6 +372,7 @@ type DomainSite struct {
 
 type Config struct {
 	Domain, Mode, Upstream, Site, Title, Description, Bundle, Cert, Chain, Key string
+	TLSMin                                                                     string       `json:"TLSMin,omitempty"`
 	ExtraDomains                                                               []DomainSite `json:"ExtraDomains,omitempty"`
 	Port                                                                       int
 	QUIC                                                                       bool

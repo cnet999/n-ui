@@ -87,7 +87,7 @@ func expiry(c Config) string {
 	}
 	domains := configDomains(c)
 	if len(domains) > 0 && running() {
-		cacheKey := fmt.Sprintf("%d|%s|%s|%s", c.Port, c.Cert, c.Chain, strings.Join(domains, ","))
+		cacheKey := fmt.Sprintf("%d|%s|%s|%s|%s", c.Port, c.Cert, c.TLSMin, c.Chain, strings.Join(domains, ","))
 		now := time.Now()
 		expiryMu.Lock()
 		if cacheKey == expiryCacheKey && now.Before(expiryCacheExp) {

@@ -860,6 +860,7 @@ async function load(resetAll = false) {
   editorRevision.value = state.value.revision;
   subscription.value = null;
   c.value = structuredClone(JSON.parse(JSON.stringify(src)));
+  c.value.TLSMin = c.value.TLSMin === "tls1.3" ? "tls1.3" : "tls1.2";
   if (!Array.isArray(c.value.Accounts)) c.value.Accounts = [];
   if (!Array.isArray(c.value.ExtraDomains)) c.value.ExtraDomains = [];
   for (const ed of c.value.ExtraDomains) {
@@ -1156,6 +1157,7 @@ function apply() {
   }
   c.value.Port = port;
   c.value.Domain = (c.value.Domain || "").trim().toLowerCase();
+  c.value.TLSMin = c.value.TLSMin === "tls1.3" ? "tls1.3" : "tls1.2";
   if (duplicateExtraDomain.value) {
     setFeedback(
       `主服务域名与附加域名 ${duplicateExtraDomain.value} 重复，请修改或移除重复项`,
@@ -1992,6 +1994,16 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                 <span class="pill muted">
                   {{ state.config.QUIC ? "HTTP/3 (QUIC)" : "HTTP/2" }}
                 </span>
+                <span
+                  class="pill"
+                  :class="state.config.TLSMin === 'tls1.3' ? 'ok' : 'muted'"
+                >
+                  {{
+                    state.config.TLSMin === "tls1.3"
+                      ? "仅 TLS 1.3"
+                      : "TLS 1.2 / 1.3"
+                  }}
+                </span>
               </div>
               <h2>
                 {{
@@ -2143,6 +2155,14 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
               <div class="line">
                 <span>核心版本</span>
                 <span class="kv-val mono">{{ state.version || "未安装" }}</span>
+              </div>
+              <div class="line">
+                <span>TLS 握手协议</span>
+                <span class="kv-val mono">{{
+                  state.config.TLSMin === "tls1.3"
+                    ? "仅 TLS 1.3"
+                    : "TLS 1.2 + TLS 1.3"
+                }}</span>
               </div>
               <div class="line">
                 <span>管理员账号</span>
@@ -2342,6 +2362,17 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                 </div>
               </div>
             </div>
+
+            <label
+              >TLS 握手协议版本<select v-model="c.TLSMin">
+                <option value="tls1.2">
+                  TLS 1.2 + TLS 1.3（默认兼容，优先协商 TLS 1.3）
+                </option>
+                <option value="tls1.3">
+                  仅 TLS 1.3（强制使用 TLS 1.3 握手，拒绝 TLS 1.2 及以下）
+                </option>
+              </select></label
+            >
 
             <label class="toggle-row">
               <input type="checkbox" class="switch" v-model="c.QUIC" />
@@ -3159,12 +3190,29 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
               当前证书最早到期日期 {{ state.expiry || "未知" }}
               {{ !Number.isNaN(days) && days <= 30 ? "· 请及时续期" : "" }}
             </p>
-            <label
-              >托管方式<select v-model="c.Cert">
-                <option value="auto">Let’s Encrypt 自动管理（443，支持跨根域名）</option>
-                <option value="file">本地路径 / 上传 / DNS 签发</option>
-              </select></label
-            >
+            <div class="pair">
+              <label
+                >托管方式<select v-model="c.Cert">
+                  <option value="auto">
+                    Let’s Encrypt 自动管理（443，支持跨根域名）
+                  </option>
+                  <option value="file">本地路径 / 上传 / DNS 签发</option>
+                </select></label
+              >
+              <label
+                >TLS 握手协议版本<select v-model="c.TLSMin">
+                  <option value="tls1.2">
+                    TLS 1.2 + TLS 1.3（默认兼容，优先协商 TLS 1.3）
+                  </option>
+                  <option value="tls1.3">
+                    仅 TLS 1.3（强制使用 TLS 1.3 握手，拒绝 TLS 1.2 及以下）
+                  </option>
+                </select></label
+              >
+            </div>
+            <p class="hint">
+              X.509 证书本身不区分 TLS 1.2 / 1.3，切换握手协议版本无需重新签发或更换证书，点击右上角「保存并应用」即可生效。
+            </p>
             <template v-if="c.Cert === 'file'">
               <p v-if="allDomains.length > 1" class="hint">
                 当前配置了 {{ allDomains.length }} 个域名：上传或本地证书须包含全部域名（多域名 SAN 或通配符证书），或使用下方 DNS 自动签发一次性申请。
@@ -3296,6 +3344,9 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
             <div class="card-head">
               <h3><History aria-hidden="true" />DNS 续期日志</h3>
             </div>
+            <p class="hint">
+              仅记录通过上方「DNS 自动签发」申请证书的每日定时续期检查（<code>退出码 0</code> 代表定时任务执行正常；若 <code>Starting cron</code> 与 <code>End cron</code> 之间无域名输出，说明当前未通过 DNS 签发过证书——443 自动管理模式由核心内置自动续期，无需经过此任务）。
+            </p>
             <pre class="log-box">{{
               state.renewal || "暂无定时检查记录"
             }}</pre>

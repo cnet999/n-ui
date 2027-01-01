@@ -5,12 +5,14 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1006,5 +1008,139 @@ func TestBundleUploadNonBlockingAndRollbackExpirySync(t *testing.T) {
 	masked := sanitizeOutput("SAVED_CF_Token='secret-token-value'\nDone", nil)
 	if strings.Contains(masked, "secret-token-value") {
 		t.Fatalf("sanitizeOutput leaked SAVED_CF_Token: %s", masked)
+	}
+}
+
+func TestTLSProtocolVersionSelectionRenderValidateProbeAndBackup(t *testing.T) {
+	fixture(t)
+
+	primaryID := strings.Repeat("a", 48)
+	extraID := strings.Repeat("b", 48)
+	base := Config{
+		Domain: "tls.example.com",
+		Port:   443,
+		QUIC:   true,
+		Cert:   "auto",
+		Mode:   "template",
+		Site:   "studio",
+		Title:  "TLS Test",
+		ExtraDomains: []DomainSite{
+			{Domain: "sub.example.com", Mode: "template", Site: "journal", Title: "Sub"},
+		},
+		Accounts: []Account{{ID: "u1", Name: "alice", Password: "alice-password-1234", Enabled: true}},
+	}
+
+	// 1) Default ("", "tls1.2") renders byte-for-byte without extra tls block on auto cert.
+	defAuto := string(renderWithSites(base, primaryID, map[string]string{"sub.example.com": extraID}))
+	if strings.Contains(defAuto, "protocols tls1.3") || strings.Contains(defAuto, "\n tls ") || strings.Contains(defAuto, "\n tls {") {
+		t.Fatalf("default auto cert Caddyfile must not emit custom tls block:\n%s", defAuto)
+	}
+	base12 := base
+	base12.TLSMin = "TLS1.2"
+	if string(renderWithSites(base12, primaryID, map[string]string{"sub.example.com": extraID})) != defAuto {
+		t.Fatal("TLSMin=tls1.2 should normalize to default Caddyfile output")
+	}
+
+	// 2) Strict TLS 1.3 with auto cert emits `tls { protocols tls1.3 tls1.3 }` and preserves extractSiteIDs.
+	strictAuto := base
+	strictAuto.TLSMin = "tls1.3"
+	if err := validate(strictAuto); err != nil {
+		t.Fatalf("valid TLSMin=tls1.3 rejected: %v", err)
+	}
+	auto13 := renderWithSites(strictAuto, primaryID, map[string]string{"sub.example.com": extraID})
+	if !strings.Contains(string(auto13), " tls {\n  protocols tls1.3 tls1.3\n }\n route {") {
+		t.Fatalf("missing strict TLS 1.3 block for auto cert:\n%s", string(auto13))
+	}
+	gotPrimary, gotExtras := extractSiteIDs(auto13)
+	if gotPrimary != primaryID || gotExtras["sub.example.com"] != extraID {
+		t.Fatalf("extractSiteIDs broken by tls block: primary=%q extras=%+v", gotPrimary, gotExtras)
+	}
+
+	// 3) Strict TLS 1.3 with file cert emits `tls <chain> <key> { protocols tls1.3 tls1.3 }`.
+	strictFile := strictAuto
+	strictFile.Port = 8443
+	strictFile.Cert = "file"
+	strictFile.Chain = "/etc/navie/certs/fullchain.pem"
+	strictFile.Key = "/etc/navie/certs/key.pem"
+	file13 := string(renderWithSites(strictFile, primaryID, map[string]string{"sub.example.com": extraID}))
+	wantFileTLS := " tls /etc/navie/certs/fullchain.pem /etc/navie/certs/key.pem {\n  protocols tls1.3 tls1.3\n }\n route {"
+	if !strings.Contains(file13, wantFileTLS) {
+		t.Fatalf("missing strict TLS 1.3 block for file cert:\n%s", file13)
+	}
+
+	// 4) Reject invalid / deprecated / injected TLSMin values across validate and validateDraftFields.
+	for _, bad := range []string{"tls1.0", "tls1.1", "ssl3.0", "tls1.3\n }\n respond /pwn 200 {"} {
+		cBad := base
+		cBad.TLSMin = bad
+		if err := validate(cBad); err == nil {
+			t.Fatalf("expected validate to reject TLSMin=%q", bad)
+		}
+		if err := validateDraftFields(cBad); err == nil {
+			t.Fatalf("expected validateDraftFields to reject TLSMin=%q", bad)
+		}
+	}
+
+	// 5) Backup & restore preserves TLSMin="tls1.3" AND accepts pre-1.14.0 backups without TLSMin.
+	raw13, _ := json.Marshal(strictAuto)
+	if err := commitConfig(raw13, nil); err != nil {
+		t.Fatal(err)
+	}
+	bk, err := exportBackup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bk.Config.TLSMin != "tls1.3" {
+		t.Fatalf("expected backup TLSMin=tls1.3, got %q", bk.Config.TLSMin)
+	}
+	bkBytes, _ := json.Marshal(bk)
+	// Clear config to simulate fresh host without core binary (restores to draft).
+	if _, err := restoreBackup(bytes.NewReader(bkBytes)); err != nil {
+		t.Fatalf("restoreBackup failed for TLSMin=tls1.3 backup: %v", err)
+	}
+	draft, err := loadDraft()
+	if err != nil || draft == nil || draft.Config.TLSMin != "tls1.3" {
+		t.Fatalf("restored draft lost TLSMin=tls1.3: %+v err=%v", draft, err)
+	}
+
+	// 6) Active TLS handshake verification: probeTLSConfigForHost rejects TLS 1.2-only server when TLSMin="tls1.3".
+	chainPath, keyPath := writeSelfSignedSAN(t, t.TempDir(), []string{"tls.example.com"})
+	pairCert, err := tls.LoadX509KeyPair(chainPath, keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	startTLSServer := func(maxVer uint16) (int, func()) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tlsLn := tls.NewListener(ln, &tls.Config{
+			Certificates: []tls.Certificate{pairCert},
+			MinVersion:   tls.VersionTLS12,
+			MaxVersion:   maxVer,
+		})
+		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(200)
+		})}
+		go srv.Serve(tlsLn)
+		port := ln.Addr().(*net.TCPAddr).Port
+		return port, func() { _ = srv.Close() }
+	}
+
+	p12, close12 := startTLSServer(tls.VersionTLS12)
+	defer close12()
+	probeCfg := Config{Domain: "tls.example.com", Port: p12, Cert: "file", Chain: chainPath, Key: keyPath, Mode: "template"}
+	if err := probeSite(probeCfg); err != nil {
+		t.Fatalf("default TLS 1.2+1.3 probe should accept TLS 1.2 server: %v", err)
+	}
+	probeCfg.TLSMin = "tls1.3"
+	if err := probeSite(probeCfg); err == nil {
+		t.Fatal("strict TLS 1.3 probe must reject a TLS 1.2-only server")
+	}
+
+	p13, close13 := startTLSServer(tls.VersionTLS13)
+	defer close13()
+	probeCfg.Port = p13
+	if err := probeSite(probeCfg); err != nil {
+		t.Fatalf("strict TLS 1.3 probe should succeed against TLS 1.3 server: %v", err)
 	}
 }

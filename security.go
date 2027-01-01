@@ -552,6 +552,9 @@ func validateDraftFields(c Config) error {
 	if c.Cert == "auto" && c.Port != 443 {
 		return errors.New("独立端口请选择 DNS 或已有证书")
 	}
+	if !validTLSMin(c.TLSMin) {
+		return errors.New("备份中的 TLS 协议版本无效")
+	}
 	switch c.Mode {
 	case "template":
 		if !match("studio|journal", c.Site) || len(c.Title) > 200 || len(c.Description) > 5000 {
