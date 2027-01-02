@@ -1138,7 +1138,8 @@ func expire() error {
 
 func scheduler() {
 	ticker := time.NewTicker(10 * time.Second)
-	for ; ; <-ticker.C {
+	var lastPrune time.Time
+	for now := range ticker.C {
 		if lock.TryLock() {
 			func() {
 				defer lock.Unlock()
@@ -1149,6 +1150,10 @@ func scheduler() {
 				}()
 				if e := expire(); e != nil {
 					setLast("到期处理", e)
+				}
+				if lastPrune.IsZero() || now.Sub(lastPrune) >= time.Hour {
+					lastPrune = now
+					pruneAllLogs(getLogRetentionDays(), now)
 				}
 			}()
 		}

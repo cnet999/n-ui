@@ -1671,6 +1671,124 @@ section,
 }
 
 /* ==================== Logs, Audit & Footer ==================== */
+.sys-gauges {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.gauge-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: 14px 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  min-width: 0;
+}
+
+.gauge-ring-wrap {
+  position: relative;
+  width: 84px;
+  height: 84px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 8px;
+}
+
+.gauge-svg {
+  width: 84px;
+  height: 84px;
+  transform: rotate(-90deg);
+}
+
+.gauge-track {
+  fill: none;
+  stroke: var(--border);
+  stroke-width: 7.5;
+}
+
+.gauge-bar {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 7.5;
+  stroke-linecap: round;
+  transition:
+    stroke-dashoffset 0.45s ease,
+    stroke 0.3s ease;
+}
+
+.gauge-bar.is-warn {
+  stroke: var(--warn-dot);
+}
+
+.gauge-bar.is-danger {
+  stroke: var(--danger);
+}
+
+.gauge-pct {
+  position: absolute;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.gauge-label {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--ink);
+  line-height: 1.3;
+}
+
+.gauge-sub {
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--ink-2);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sys-telemetry {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.sys-col {
+  padding: 4px 14px;
+  border-radius: 11px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  min-width: 0;
+}
+
+.sys-col .line:last-child {
+  border-bottom: 0;
+}
+
+.ip-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 7px;
+}
+
+.cleanup-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
 .log-box {
   margin: 0;
   padding: 14px 16px;
@@ -1717,6 +1835,7 @@ section,
   .grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+  .sys-telemetry,
   .overview-split {
     grid-template-columns: 1fr;
   }
@@ -1827,7 +1946,8 @@ section,
     font-size: 21px;
   }
 
-  .grid {
+  .grid,
+  .sys-gauges {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 10px;
   }

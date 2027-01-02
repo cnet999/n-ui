@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# n-ui 1.14.0 — download the matching native release, then run its installer.
+# n-ui 1.15.0 — download the matching native release, then run its installer.
 set -euo pipefail
 
 deploy() (
-  local version=1.14.0 arch expected file dir
+  local version=1.15.0 arch expected file dir
   local -a elevate=()
   if [[ ! -r /etc/os-release || ! -d /run/systemd/system ]]; then
     echo '请使用已启动 systemd 的 Debian 或 Ubuntu 服务器。' >&2
@@ -16,8 +16,8 @@ deploy() (
   esac
   arch=$(dpkg --print-architecture)
   case "$arch" in
-    amd64) expected=42a82fc3d558ff4cb5f32bfe943e07cabc991c42fecc4921cd4d45d10e4e8b8a ;;
-    arm64) expected=0c39c686c2c56d036df37c7260919344a4eca32965d03a335aca1617aaac495d ;;
+    amd64) expected=da7f5cbf6dc4b41fd2a2273256d767ee2c611d5cee9a7276e7ad907a0e984a22 ;;
+    arm64) expected=c81871bdb144c102ae4d0a97bee0de4057cf8b4c38dfe567c66389caaa1bbd82 ;;
     *) echo "暂不支持 $arch" >&2; exit 1 ;;
   esac
   if (( EUID != 0 )); then

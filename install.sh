@@ -59,11 +59,13 @@ install -d -m 0750 -g navie /etc/navie /etc/navie/certs
 if [[ ! -d /etc/navie/panel ]]; then
   install -d -m 0750 -o root -g navie /etc/navie/panel
 fi
-install -d /usr/local/lib/navie
-install -m 0755 "navie-linux-$arch" /usr/local/lib/navie/panel
-install -m 0755 navie /usr/local/sbin/navie
-install -m 0755 n-ui /usr/local/sbin/n-ui
-install -m 0755 renew /usr/local/lib/navie/renew
+install -d -m 0755 -o root -g root /usr/local/lib/navie
+install -m 0755 -o root -g root "navie-linux-$arch" /usr/local/lib/navie/panel
+install -m 0755 -o root -g root maint /usr/local/lib/navie/maint
+install -m 0755 -o root -g root naive /usr/local/sbin/naive
+ln -sf /usr/local/sbin/naive /usr/local/sbin/navie
+install -m 0755 -o root -g root n-ui /usr/local/sbin/n-ui
+install -m 0755 -o root -g root renew /usr/local/lib/navie/renew
 install -m 0644 navie*.service navie*.timer /etc/systemd/system/
 access_state=existing
 if [[ ! -f /etc/navie/panel.env ]]; then
@@ -73,7 +75,7 @@ if [[ ! -f /etc/navie/panel.env ]]; then
 fi
 chmod 0600 /etc/navie/panel.env
 cat > /etc/sudoers.d/navie.tmp << 'EOF'
-navie ALL=(root) NOPASSWD: /usr/bin/systemctl start navie-core.service, /usr/bin/systemctl stop navie-core.service, /usr/bin/systemctl restart navie-core.service, /usr/bin/systemctl reload navie-core.service, /usr/bin/systemctl reload-or-restart navie-core.service, /usr/bin/systemctl start navie-check.service, /usr/bin/systemctl start navie-inspect.service, /usr/bin/systemctl start navie-validate.service
+navie ALL=(root) NOPASSWD: /usr/bin/systemctl start navie-core.service, /usr/bin/systemctl stop navie-core.service, /usr/bin/systemctl restart navie-core.service, /usr/bin/systemctl reload navie-core.service, /usr/bin/systemctl reload-or-restart navie-core.service, /usr/bin/systemctl start navie-check.service, /usr/bin/systemctl start navie-inspect.service, /usr/bin/systemctl start navie-validate.service, /usr/local/lib/navie/maint
 EOF
 chmod 0440 /etc/sudoers.d/navie.tmp
 visudo -cf /etc/sudoers.d/navie.tmp
@@ -87,12 +89,16 @@ if [[ ! -s /var/lib/navie/panel.db ]]; then
   echo "初始管理员口令（请立即保存）   $pw"
 else
   cur_user=$(runuser -u navie -- env NAVIE_HOME=/var/lib/navie /usr/local/lib/navie/panel user 2>/dev/null || echo 'admin')
-  echo "保留现有数据库，当前管理员用户名：$cur_user（可在「面板设置」或运行 sudo navie reset 修改）"
+  echo "保留现有数据库，当前管理员用户名：$cur_user（可在「面板设置」或运行 sudo naive reset 修改）"
 fi
 chmod 0600 /var/lib/navie/panel.db
 chmod 0600 /var/lib/navie/panel.db-wal /var/lib/navie/panel.db-shm 2>/dev/null || true
 ss -ltn '( sport = :80 or sport = :443 or sport = :7891 )'
-systemctl enable navie-core.service navie.service navie-renew.timer
-systemctl restart navie-renew.timer
-/usr/local/sbin/navie install-access "$access_state"
-echo '安装完成。运行 sudo n-ui 打开交互管理菜单，sudo navie status 查看当前地址；如需 DNS 自动签发或源码编译核心请运行 sudo navie tools。'
+systemctl enable navie-core.service navie.service
+if runuser -u navie -- env NAVIE_HOME=/var/lib/navie /usr/local/lib/navie/panel has-dns-cert >/dev/null 2>&1; then
+  systemctl enable --now navie-renew.timer
+else
+  systemctl disable --now navie-renew.timer 2>/dev/null || true
+fi
+/usr/local/sbin/naive install-access "$access_state"
+echo '安装完成。运行 sudo n-ui 打开交互管理菜单，sudo naive status 查看当前地址；如需 DNS 自动签发或源码编译核心请运行 sudo naive tools。'

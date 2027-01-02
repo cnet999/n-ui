@@ -2,6 +2,9 @@
 set -eu
 if [ "${1:-}" = cron ]; then
   cd /var/lib/navie
+  if ! NAVIE_HOME=/var/lib/navie /usr/local/lib/navie/panel has-dns-cert >/dev/null 2>&1; then
+    exit 0
+  fi
   status=0
   out=$(.acme.sh/acme.sh --cron --home /var/lib/navie/.acme.sh 2>&1) || status=$?
   {

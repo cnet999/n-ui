@@ -577,6 +577,25 @@ func main() {
 		must(syncCoreBeforeStart(true))
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "has-dns-cert" {
+		if exists("panel.db") {
+			must(openDB())
+			defer db.Close()
+		}
+		if hasManagedDNSCerts() {
+			return
+		}
+		os.Exit(1)
+	}
+	if len(os.Args) > 1 && os.Args[1] == "clean-cache" {
+		if exists("panel.db") {
+			must(openDB())
+			defer db.Close()
+		}
+		scanOrCleanPanelCache(true)
+		pruneAllLogs(getLogRetentionDays(), time.Now())
+		return
+	}
 	must(openDB())
 	defer db.Close()
 	if len(os.Args) > 1 {
@@ -634,12 +653,14 @@ func main() {
 	adminHash, err := get("admin")
 	must(err)
 	if adminHash == "" {
-		log.Fatal("请先通过标准输入设置密码: navie-panel reset")
+		log.Fatal("请先通过标准输入设置密码: sudo naive reset")
 	}
 	cfg := accessFromEnv()
 	tlsConfig, err := cfg.transport(false)
 	must(err)
 	local = cfg.loopback()
+	startSysSampler()
+	go syncRenewTimer()
 	server := http.Server{Addr: cfg.addr, Handler: routes(), TLSConfig: tlsConfig, ReadHeaderTimeout: 8 * time.Second, ReadTimeout: 3 * time.Minute, WriteTimeout: 3 * time.Minute, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384}
 	go scheduler()
 	log.Print("navie ", cfg.addr)
@@ -679,10 +700,17 @@ func requestIsHTTPS(r *http.Request) bool {
 	if r.TLS != nil || proxyHost(r.Host) {
 		return true
 	}
-	if local {
-		if strings.HasPrefix(strings.ToLower(r.Header.Get("Origin")), "https://") {
+	if orig := strings.TrimSpace(r.Header.Get("Origin")); strings.HasPrefix(strings.ToLower(orig), "https://") {
+		if local {
 			return true
 		}
+		if os.Getenv("NAVIE_TRUST_PROXY") == "1" {
+			if u, err := url.Parse(orig); err == nil && normalizeOriginAuthority("https", u.Host) == normalizeOriginAuthority("https", r.Host) {
+				return true
+			}
+		}
+	}
+	if local {
 		if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
 			return true
 		}
@@ -742,7 +770,10 @@ func sameOriginAPIRequest(r *http.Request) bool {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return false
 	}
-	if !local && r.TLS == nil && u.Scheme != "http" {
+	if r.TLS != nil && u.Scheme != "https" {
+		return false
+	}
+	if !local && r.TLS == nil && u.Scheme != "http" && os.Getenv("NAVIE_TRUST_PROXY") != "1" {
 		return false
 	}
 	if local && hostIsLoopback(r.Host) && os.Getenv("NAVIE_PROXY_HOST") == "" {
@@ -1378,10 +1409,11 @@ func routes() http.Handler {
 			switch op {
 			case "logout":
 				recordAudit(clientKey(r), "logout", true, "退出登录")
-			case "state", "task", "releases", "export", "password", "credentials", "dns", "install",
-				"audit", "backup", "totp/setup", "totp/enable", "totp/disable", "bundle", "cert":
+			case "state", "sys", "task", "releases", "export", "password", "credentials", "dns", "install",
+				"audit", "logs/service", "cleanup/scan", "settings/panel-cert",
+				"backup", "totp/setup", "totp/enable", "totp/disable", "bundle", "cert":
 				result, err = action(op, sid, w, r)
-				if op == "password" || op == "credentials" || op == "totp/enable" || op == "totp/disable" || op == "backup" || op == "bundle" || op == "cert" {
+				if op == "password" || op == "credentials" || op == "totp/enable" || op == "totp/disable" || op == "backup" || op == "bundle" || op == "cert" || op == "settings/panel-cert" {
 					setLast(op, err)
 				}
 			default:
@@ -1466,12 +1498,77 @@ func action(op, sid string, w http.ResponseWriter, r *http.Request) (any, error)
 			"renewal":          renewalLog(),
 			"local":            local,
 			"accessMode":       accessFromEnv().label(),
+			"panelAccess":      currentPanelAccessView(),
 			"panelPath":        getPanelPath(),
 			"adminUser":        adminUser,
 			"defaultAdminUser": isDefUser,
 			"totpEnabled":      totpSt.Enabled,
+			"renewTimerActive": renewTimerActive(),
+			"logRetentionDays": getLogRetentionDays(),
+			"sys":              currentSysStats(),
 			"task":             getTask(),
 		}, nil
+	case "sys":
+		return currentSysStats(), nil
+	case "logs/service":
+		return map[string]string{"logs": readServiceLogs()}, nil
+	case "logs/settings":
+		var in struct{ RetentionDays int }
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in); err != nil {
+			return nil, errors.New("参数格式无效")
+		}
+		if err := setLogRetentionDays(in.RetentionDays); err != nil {
+			return nil, err
+		}
+		label := fmt.Sprintf("%d 天", in.RetentionDays)
+		if in.RetentionDays == 0 {
+			label = "不限天数（仅限容保护）"
+		}
+		recordAudit(ip, "logs", true, "设置日志最长保留时间为 "+label)
+		return map[string]any{"ok": true, "logRetentionDays": in.RetentionDays}, nil
+	case "logs/clear":
+		var in struct{ Target string }
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in); err != nil {
+			return nil, errors.New("参数格式无效")
+		}
+		tgt := strings.ToLower(strings.TrimSpace(in.Target))
+		if err := clearPanelLogs(tgt); err != nil {
+			return nil, err
+		}
+		if tgt != "audit" && tgt != "all" {
+			recordAudit(ip, "logs", true, "手动清理日志（"+tgt+"）")
+		}
+		return map[string]any{"ok": true}, nil
+	case "cleanup/scan":
+		return scanCleanup(), nil
+	case "cleanup/run":
+		var in struct {
+			Panel  bool `json:"Panel"`
+			System bool `json:"System"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in); err != nil {
+			return nil, errors.New("参数格式无效")
+		}
+		res, err := runCleanup(in.Panel, in.System)
+		if err != nil {
+			return nil, err
+		}
+		recordAudit(ip, "cleanup", true, fmt.Sprintf("执行垃圾与缓存清理（面板:%v 系统:%v）", in.Panel, in.System))
+		return res, nil
+	case "settings/panel-cert":
+		res, err := uploadPanelCert(r)
+		if err == nil {
+			recordAudit(ip, "access", true, "上传管理面板 HTTPS 证书文件")
+		}
+		return res, err
+	case "settings/access":
+		res, err := applyWebPanelAccess(r)
+		if err != nil {
+			recordAudit(ip, "access", false, "修改面板监听设置失败："+err.Error())
+			return nil, err
+		}
+		recordAudit(ip, "access", true, fmt.Sprintf("修改面板监听地址为 %v", res["addr"]))
+		return res, nil
 	case "subscription/get", "subscription/reset":
 		return subscriptionPath(r.URL.Query().Get("id"), op == "subscription/reset")
 	case "draft/discard":

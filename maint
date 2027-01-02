@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+[[ $EUID == 0 ]] || {
+  echo 'maint requires root' >&2
+  exit 1
+}
+
+home=/var/lib/navie
+envfile=/etc/navie/panel.env
+
+sum_find_bytes() {
+  awk '{s+=$1} END {printf "%.0f", s+0}'
+}
+
+measure_sys_trash() {
+  apt_b=0
+  if [[ -d /var/cache/apt/archives ]]; then
+    apt_b=$(find /var/cache/apt/archives -maxdepth 1 -type f -name '*.deb' -printf '%s\n' 2>/dev/null | sum_find_bytes)
+  fi
+  tmp_b=$(find /tmp /var/tmp -xdev -mindepth 1 -type f -mmin +1440 -printf '%s\n' 2>/dev/null | sum_find_bytes)
+  rot_b=0
+  if [[ -d /var/log ]]; then
+    rot_b=$(find /var/log -xdev -type f \( -name '*.gz' -o -name '*.xz' -o -name '*.old' -o -name '*.1' -o -name '*.[0-9].gz' \) -printf '%s\n' 2>/dev/null | sum_find_bytes)
+  fi
+  jrn_b=0
+  for jd in /var/log/journal /run/log/journal; do
+    if [[ -d $jd ]]; then
+      part=$(find "$jd" -type f -name '*@*.journal*' -printf '%s\n' 2>/dev/null | sum_find_bytes)
+      jrn_b=$((jrn_b + part))
+    fi
+  done
+}
+
+check_panel_listener() {
+  local addr port bind host scheme target panel_path probe_host
+  addr=$(sed -n 's/^NAVIE_ADDR=//p' "$envfile")
+  port=${addr##*:}
+  bind=${addr%:*}
+  host=$(sed -n 's/^NAVIE_HOST=//p' "$envfile")
+  scheme=http
+  if grep -q '^NAVIE_TLS=.' "$envfile"; then scheme=https; fi
+  target=$bind
+  case "$bind" in
+    '' | 0.0.0.0) target=127.0.0.1 ;;
+    '[::]' | '::') target='[::1]' ;;
+    *:*)
+      if [[ $bind != \[*\] ]]; then target="[$bind]"; fi
+      ;;
+  esac
+  probe_host=$host
+  if [[ -z $probe_host ]]; then
+    probe_host=${target}
+  elif [[ $probe_host == *:* && $probe_host != \[*\] ]]; then
+    probe_host="[$probe_host]"
+  fi
+  panel_path=/
+  if [[ -s $home/panel.db ]]; then
+    panel_path=$(runuser -u navie -- env HOME="$home" NAVIE_HOME="$home" /usr/local/lib/navie/panel path 2>/dev/null || echo '/')
+    [[ -n $panel_path ]] || panel_path=/
+  fi
+  for _ in {1..10}; do
+    if systemctl is-active --quiet navie.service \
+      && curl -gkfSs --noproxy '*' --max-time 2 -H "Host: $probe_host:$port" "$scheme://$target:$port$panel_path" 2>/dev/null | grep -q 'id="app"'; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+validate_env_file() {
+  local f=$1 line addr_count=0
+  [[ -f $f && ! -L $f && -s $f ]] || return 1
+  local sz
+  sz=$(wc -c < "$f")
+  (( sz > 0 && sz <= 4096 )) || return 1
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ -n $line ]] || continue
+    if [[ ! $line =~ ^(NAVIE_ADDR|NAVIE_HOST|NAVIE_PROXY_HOST|NAVIE_TRUST_PROXY|NAVIE_HTTP_IP|NAVIE_ALLOW_HTTP|NAVIE_TLS|NAVIE_KEY)=[][A-Za-z0-9_~./:-]+$ ]]; then
+      return 1
+    fi
+    if [[ $line == NAVIE_ADDR=* ]]; then
+      addr_count=$((addr_count + 1))
+    fi
+  done < "$f"
+  (( addr_count == 1 ))
+}
+
+case "${1:-}" in
+  renew-enable)
+    systemctl enable --now navie-renew.timer >/dev/null 2>&1 || true
+    ;;
+  renew-disable)
+    systemctl disable --now navie-renew.timer >/dev/null 2>&1 || true
+    ;;
+  journal-tail)
+    journalctl -u navie.service -u navie-core.service -u navie-sync.service -u navie-renew.service -n 120 --no-pager -o short-iso 2>/dev/null || true
+    ;;
+  journal-clean)
+    arg=${2:-}
+    if [[ $arg == clear ]]; then
+      journalctl --rotate >/dev/null 2>&1 || true
+      journalctl --vacuum-time=1s >/dev/null 2>&1 || true
+    elif [[ $arg =~ ^[0-9]{1,4}$ ]] && (( 10#$arg >= 1 && 10#$arg <= 3650 )); then
+      journalctl --vacuum-time="$((10#$arg))d" >/dev/null 2>&1 || true
+    else
+      echo 'invalid journal-clean argument' >&2
+      exit 1
+    fi
+    ;;
+  sys-scan)
+    measure_sys_trash
+    printf '{"aptBytes":%s,"tmpBytes":%s,"rotatedLogBytes":%s,"journalArchiveBytes":%s}\n' "$apt_b" "$tmp_b" "$rot_b" "$jrn_b"
+    ;;
+  sys-clean)
+    days=${2:-30}
+    if [[ ! $days =~ ^[0-9]{1,4}$ ]] || (( 10#$days > 3650 )); then
+      days=30
+    fi
+    days=$((10#$days))
+    measure_sys_trash
+    before=$((apt_b + tmp_b + rot_b + jrn_b))
+    if command -v apt-get >/dev/null 2>&1; then
+      apt-get clean >/dev/null 2>&1 || true
+    fi
+    rm -f /var/cache/apt/archives/partial/* 2>/dev/null || true
+    find /tmp /var/tmp -xdev -mindepth 1 -type f -mmin +1440 -delete 2>/dev/null || true
+    find /tmp /var/tmp -xdev -mindepth 1 -type d -empty -mmin +1440 -delete 2>/dev/null || true
+    if [[ -d /var/log ]]; then
+      find /var/log -xdev -type f \( -name '*.gz' -o -name '*.xz' -o -name '*.old' -o -name '*.1' -o -name '*.[0-9].gz' \) -delete 2>/dev/null || true
+    fi
+    if (( days > 0 )); then
+      journalctl --vacuum-time="${days}d" >/dev/null 2>&1 || true
+    else
+      journalctl --vacuum-size=64M >/dev/null 2>&1 || true
+    fi
+    measure_sys_trash
+    after=$((apt_b + tmp_b + rot_b + jrn_b))
+    freed=$((before > after ? before - after : 0))
+    printf '{"freedBytes":%s}\n' "$freed"
+    ;;
+  schedule-access)
+    staged="$home/.next-panel.env"
+    if [[ ! -f $staged || -L $staged ]]; then
+      echo '未找到待切换的面板监听配置' >&2
+      exit 1
+    fi
+    next_root="$envfile.next"
+    install -m 0600 -o root -g root /dev/null "$next_root"
+    cat -- "$staged" > "$next_root"
+    rm -f -- "$staged"
+    if ! validate_env_file "$next_root"; then
+      rm -f -- "$next_root"
+      echo '面板监听配置校验未通过' >&2
+      exit 1
+    fi
+    systemd-run --quiet --no-block --collect --unit="navie-access-switch-$$-$(date +%s)" /usr/local/lib/navie/maint commit-access
+    ;;
+  commit-access)
+    next_root="$envfile.next"
+    [[ -f $next_root && ! -L $next_root ]] || exit 1
+    if ! validate_env_file "$next_root"; then
+      rm -f -- "$next_root"
+      exit 1
+    fi
+    sleep 0.6
+    cp -p "$envfile" "$envfile.bak"
+    chmod 0600 "$envfile.bak"
+    mv -f -- "$next_root" "$envfile"
+    chmod 0600 "$envfile"
+    if ! systemctl restart navie.service || ! check_panel_listener; then
+      cp -p "$envfile.bak" "$envfile"
+      chmod 0600 "$envfile"
+      systemctl reset-failed navie.service || true
+      systemctl restart navie.service || true
+      exit 1
+    fi
+    ;;
+  *)
+    echo 'unsupported maint action' >&2
+    exit 1
+    ;;
+esac

@@ -99,6 +99,48 @@ type AuditEntry = {
   detail: string;
 };
 
+type SysStats = {
+  cpuPercent: number;
+  cpuCores: number;
+  cpuModel?: string;
+  memUsed: number;
+  memTotal: number;
+  memPercent: number;
+  swapUsed: number;
+  swapTotal: number;
+  swapPercent: number;
+  diskUsed: number;
+  diskTotal: number;
+  diskPercent: number;
+  load: [number, number, number];
+  osUptime: number;
+  panelUptime: string;
+  panelMem: number;
+  goVersion: string;
+  osName?: string;
+  kernel?: string;
+  tcpCount: number;
+  udpCount: number;
+  netUpSpeed: number;
+  netDownSpeed: number;
+  netSentTotal: number;
+  netRecvTotal: number;
+};
+
+type CleanupScan = {
+  panelCacheBytes: number;
+  publicOrphanBytes: number;
+  certOrphanBytes: number;
+  buildCacheBytes: number;
+  dbReclaimableBytes: number;
+  systemTrashBytes: number;
+  aptCacheBytes: number;
+  tmpTrashBytes: number;
+  rotatedLogBytes: number;
+  journalArchiveBytes: number;
+  systemSupported: boolean;
+};
+
 type ThemeMode = "auto" | "light" | "dark";
 
 const tabs = ["概览", "代理与账号", "网站部署", "证书管理", "核心管理", "面板设置"];
@@ -193,7 +235,12 @@ const onSysThemeChange = () => {
   if (themeMode.value === "auto") applyThemeMode("auto");
 };
 const onVisChange = () => {
-  if (!document.hidden) onSysThemeChange();
+  if (!document.hidden) {
+    onSysThemeChange();
+    if (state.value && page.value === 0) scheduleSysPoll(300);
+  } else {
+    stopSysPoll();
+  }
 };
 
 // Credentials & panel settings state
@@ -214,6 +261,90 @@ const adminUserInput = ref(""),
   backupFile = ref<File>(),
   backupInput = ref<HTMLInputElement>(),
   audits = ref<AuditEntry[]>([]);
+
+// System telemetry (3x-ui style Overview System Status)
+const sysStats = ref<SysStats | null>(null);
+let sysPollTimer: ReturnType<typeof setTimeout> | null = null;
+function stopSysPoll() {
+  if (sysPollTimer !== null) {
+    clearTimeout(sysPollTimer);
+    sysPollTimer = null;
+  }
+}
+
+// 3x-ui style Panel Listen Address / Port / HTTPS settings
+const accessForm = ref({
+  ListenIP: "127.0.0.1",
+  ListenPort: 7891,
+  CertPath: "",
+  KeyPath: "",
+  Domain: "",
+  TrustProxy: false,
+});
+const savedAccessBaseline = ref("");
+const panelCertFile = ref<File>(),
+  panelKeyFile = ref<File>(),
+  panelCertInput = ref<HTMLInputElement>(),
+  panelKeyInput = ref<HTMLInputElement>();
+
+// Log retention, service logs viewer & system garbage cleanup state
+const retentionDays = ref(30),
+  savedRetentionDays = ref(30),
+  serviceLogsShown = ref(false),
+  serviceLogs = ref(""),
+  cleanupScan = ref<CleanupScan | null>(null),
+  cleanPanelCache = ref(true),
+  cleanSystemTrash = ref(true);
+
+const GAUGE_R = 36;
+const GAUGE_C = 2 * Math.PI * GAUGE_R;
+
+function fmtPct(v?: number): string {
+  const n = Number(v || 0);
+  if (!Number.isFinite(n) || n <= 0) return "0.0";
+  return Math.min(100, n).toFixed(1);
+}
+
+function gaugeDashOffset(v?: number): number {
+  const pct = Math.max(0, Math.min(100, Number(v || 0)));
+  return GAUGE_C * (1 - pct / 100);
+}
+
+function gaugeTier(v?: number): string {
+  const pct = Number(v || 0);
+  if (pct >= 90) return "is-danger";
+  if (pct >= 75) return "is-warn";
+  return "is-ok";
+}
+
+function fmtBytes(raw?: number): string {
+  const n = Number(raw || 0);
+  if (!Number.isFinite(n) || n <= 0) return "0 B";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let val = n;
+  let i = 0;
+  while (val >= 1024 && i < units.length - 1) {
+    val /= 1024;
+    i++;
+  }
+  return `${val >= 100 || i === 0 ? Math.round(val) : val.toFixed(val >= 10 ? 1 : 2)} ${units[i]}`;
+}
+
+function fmtDurationSec(sec?: number): string {
+  const s = Math.floor(Number(sec || 0));
+  if (!Number.isFinite(s) || s <= 0) return "—";
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d > 0) return `${d} 天 ${h} 小时 ${m} 分`;
+  if (h > 0) return `${h} 小时 ${m} 分`;
+  return `${Math.max(1, m)} 分钟`;
+}
+
+function fmtLoad(load?: [number, number, number]): string {
+  if (!Array.isArray(load) || load.length < 3) return "0.00 / 0.00 / 0.00";
+  return `${Number(load[0] || 0).toFixed(2)} / ${Number(load[1] || 0).toFixed(2)} / ${Number(load[2] || 0).toFixed(2)}`;
+}
 
 const editorRevision = ref("");
 const editorBaseline = ref("");
@@ -472,6 +603,30 @@ const credDirty = computed(
 const panelPathDirty = computed(
   () => !!state.value && panelPathInput.value.trim() !== savedPanelPath.value,
 );
+const accessDirty = computed(
+  () =>
+    !!state.value &&
+    JSON.stringify(accessForm.value) !== savedAccessBaseline.value,
+);
+const listenIpPresets = computed<string[]>(() => {
+  const out = ["127.0.0.1", "0.0.0.0", "::"];
+  const extras: string[] = Array.isArray(state.value?.panelAccess?.interfaceIPs)
+    ? state.value.panelAccess.interfaceIPs
+    : [];
+  for (const ip of extras) {
+    if (ip && !out.includes(ip)) out.push(ip);
+  }
+  return out;
+});
+const isOpenHttpListen = computed(() => {
+  const ip = (accessForm.value.ListenIP || "").trim() || "0.0.0.0";
+  return (
+    ip !== "127.0.0.1" &&
+    ip !== "::1" &&
+    ip !== "[::1]" &&
+    !accessForm.value.CertPath.trim()
+  );
+});
 const nextPwdBytes = computed(() => new TextEncoder().encode(nextPwd.value).length);
 const nextPwdValid = computed(
   () =>
@@ -641,6 +796,7 @@ async function api(op: string, body: any = {}) {
   });
   if (r.status === 401) {
     stopPoll();
+    stopSysPoll();
     state.value = null;
     metaInitialized.value = false;
     currentPwd.value = "";
@@ -804,11 +960,69 @@ async function loadAudit() {
   } catch {}
 }
 
+function scheduleSysPoll(delay = 3000) {
+  stopSysPoll();
+  if (!state.value || page.value !== 0 || document.hidden) return;
+  sysPollTimer = setTimeout(async () => {
+    sysPollTimer = null;
+    if (!state.value || page.value !== 0 || document.hidden) return;
+    try {
+      const r = await fetch("./api/sys", {
+        method: "POST",
+        headers: { "X-Navie": "1" },
+        body: "{}",
+      });
+      if (r.ok) {
+        const data: SysStats = await r.json();
+        sysStats.value = data;
+        if (state.value && data.panelUptime) {
+          state.value.uptime = data.panelUptime;
+        }
+      }
+    } catch {}
+    scheduleSysPoll(3000);
+  }, delay);
+}
+
+function syncAccessDraft(pa: any, force = false) {
+  if (!pa) return;
+  const next = {
+    ListenIP: String(pa.listenIP ?? "127.0.0.1"),
+    ListenPort: Number(pa.listenPort || 7891),
+    CertPath: String(pa.certPath ?? ""),
+    KeyPath: String(pa.keyPath ?? ""),
+    Domain: String(pa.domain ?? ""),
+    TrustProxy: !!pa.trustProxy,
+  };
+  const nextBase = JSON.stringify(next);
+  if (
+    !metaInitialized.value ||
+    force ||
+    JSON.stringify(accessForm.value) === savedAccessBaseline.value
+  ) {
+    accessForm.value = next;
+  }
+  savedAccessBaseline.value = nextBase;
+}
+
 async function syncMeta(opts?: {
   resetCredentials?: boolean;
   resetPanelPath?: boolean;
+  resetAccess?: boolean;
 }) {
   state.value = await api("state");
+  if (state.value.sys) {
+    sysStats.value = state.value.sys;
+  }
+  const nextRet =
+    typeof state.value.logRetentionDays === "number"
+      ? state.value.logRetentionDays
+      : 30;
+  if (!metaInitialized.value || retentionDays.value === savedRetentionDays.value) {
+    retentionDays.value = nextRet;
+  }
+  savedRetentionDays.value = nextRet;
+  syncAccessDraft(state.value.panelAccess, !!opts?.resetAccess);
   const nextPath = state.value.panelPath || "/";
   const nextUser = state.value.adminUser || "admin";
   if (
@@ -844,7 +1058,14 @@ function resetCredentialsDraft() {
 }
 
 async function load(resetAll = false) {
-  await syncMeta({ resetCredentials: resetAll, resetPanelPath: resetAll });
+  await syncMeta({
+    resetCredentials: resetAll,
+    resetPanelPath: resetAll,
+    resetAccess: resetAll,
+  });
+  if (page.value === 0) {
+    scheduleSysPoll(3000);
+  }
   if (resetAll) {
     currentPwd.value = "";
     nextPwd.value = "";
@@ -895,12 +1116,17 @@ function discardDraft() {
 }
 
 watch(page, (p) => {
+  if (p === 0 && state.value) {
+    scheduleSysPoll(500);
+  } else {
+    stopSysPoll();
+  }
   if (p === 5 && state.value) loadAudit();
 });
 
 function refresh() {
   if (
-    !(dirty.value || credDirty.value || panelPathDirty.value) ||
+    !(dirty.value || credDirty.value || panelPathDirty.value || accessDirty.value) ||
     confirm("放弃未应用的更改？")
   ) {
     job("刷新", () => load(true));
@@ -963,6 +1189,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   stopPoll();
+  stopSysPoll();
   if (noticeTimer !== null) clearTimeout(noticeTimer);
   sysDarkQuery?.removeEventListener?.("change", onSysThemeChange);
   document.removeEventListener("visibilitychange", onVisChange);
@@ -992,8 +1219,149 @@ function login() {
 function logout() {
   job("退出", async () => {
     stopPoll();
+    stopSysPoll();
     await api("logout");
     location.reload();
+  });
+}
+
+function resetAccessDraft() {
+  syncAccessDraft(state.value?.panelAccess, true);
+}
+
+function uploadPanelCertPair() {
+  if (!panelCertFile.value || !panelKeyFile.value) return;
+  job("上传面板证书", async () => {
+    const res = await api("settings/panel-cert", {
+      Chain: await panelCertFile.value!.text(),
+      Key: await panelKeyFile.value!.text(),
+    });
+    accessForm.value.CertPath = res.CertPath || "";
+    accessForm.value.KeyPath = res.KeyPath || "";
+    panelCertFile.value = undefined;
+    panelKeyFile.value = undefined;
+    if (panelCertInput.value) panelCertInput.value.value = "";
+    if (panelKeyInput.value) panelKeyInput.value.value = "";
+    await loadAudit();
+    return "面板证书已上传并回填路径，请点击「保存监听设置并重启面板」生效";
+  });
+}
+
+function savePanelAccess() {
+  const port = Number(accessForm.value.ListenPort);
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+    setFeedback("面板监听端口须为 1024–65535 之间的整数", true);
+    return;
+  }
+  accessForm.value.ListenPort = port;
+  const ip = (accessForm.value.ListenIP || "").trim() || "0.0.0.0";
+  accessForm.value.ListenIP = ip;
+  if (
+    !confirm(
+      `确认将面板监听切换为 ${ip}:${port} 并自动重启面板？（若新地址不可达将在 10 秒内自动回滚）`,
+    )
+  ) {
+    return;
+  }
+  job("切换面板监听设置", async () => {
+    const res = await api("settings/access", accessForm.value);
+    await loadAudit();
+    if (res?.restarting) {
+      stopSysPoll();
+      const nextScheme = res.scheme || location.protocol.replace(":", "");
+      const curHost = location.hostname;
+      const canDirectJump =
+        (ip === "0.0.0.0" || ip === "::" || ip === curHost) &&
+        (location.port !== "" || nextScheme !== location.protocol.replace(":", ""));
+      if (canDirectJump) {
+        const hostPart = curHost.includes(":") ? `[${curHost}]` : curHost;
+        const targetUrl = `${nextScheme}://${hostPart}:${res.listenPort}${res.panelPath || "/"}`;
+        setTimeout(() => {
+          location.assign(targetUrl);
+        }, 1800);
+        return `面板正在重启并切换至 ${res.addr}，即将自动跳转…`;
+      }
+      return `面板正在平滑重启并切换至 ${res.addr}；如通过反向代理或 SSH 隧道访问，请同步更新转发端口后刷新页面`;
+    }
+    await syncMeta({ resetAccess: true });
+    return "面板监听设置已保存";
+  });
+}
+
+function saveLogRetention() {
+  job("保存日志保留策略", async () => {
+    const res = await api("logs/settings", {
+      RetentionDays: Number(retentionDays.value),
+    });
+    savedRetentionDays.value = res.logRetentionDays;
+    await syncMeta();
+    await loadAudit();
+    return retentionDays.value > 0
+      ? `日志最长保留时间已设为 ${retentionDays.value} 天，超期历史日志已自动裁剪`
+      : "日志保留策略已设为不限天数（仅保留条数与容量上限保护）";
+  });
+}
+
+function loadServiceLogs() {
+  job("读取服务运行日志", async () => {
+    const res = await api("logs/service");
+    serviceLogs.value = res?.logs || "暂无服务运行日志";
+    serviceLogsShown.value = true;
+  });
+}
+
+function clearLogs(
+  target: "audit" | "renewal" | "service" | "all",
+  label: string,
+) {
+  if (!confirm(`确认清空${label}？此操作不可撤销。`)) return;
+  job(`清空${label}`, async () => {
+    await api("logs/clear", { Target: target });
+    if (target === "service" || target === "all") {
+      serviceLogs.value = "暂无服务运行日志";
+    }
+    await syncMeta();
+    await loadAudit();
+    return `已清空${label}`;
+  });
+}
+
+function scanTrash() {
+  job("扫描可清理空间", async () => {
+    cleanupScan.value = await api("cleanup/scan");
+    const total =
+      (cleanupScan.value?.panelCacheBytes || 0) +
+      (cleanupScan.value?.systemTrashBytes || 0);
+    return total > 0
+      ? `扫描完成，共发现 ${fmtBytes(total)} 可回收缓存与垃圾`
+      : "扫描完成，当前系统十分干净，暂无多余垃圾文件";
+  });
+}
+
+function runTrashCleanup() {
+  if (!cleanPanelCache.value && !cleanSystemTrash.value) {
+    setFeedback("请至少勾选一项需要清理的内容", true);
+    return;
+  }
+  if (
+    !confirm(
+      "确认清理选中的无用缓存与系统垃圾？（当前线上生效配置、待应用草稿及活跃日志不会受任何影响）",
+    )
+  ) {
+    return;
+  }
+  job("清理系统垃圾与缓存", async () => {
+    const res = await api("cleanup/run", {
+      Panel: cleanPanelCache.value,
+      System: cleanSystemTrash.value,
+    });
+    if (res?.scan) cleanupScan.value = res.scan;
+    await syncMeta();
+    await loadAudit();
+    const freed = Number(res?.totalFreedBytes || 0);
+    return freed > 0
+      ? `清理完成，共释放 ${fmtBytes(freed)} 磁盘空间`
+      : "清理完成（数据库已完成压缩整理，无额外冗余残留文件）";
   });
 }
 
@@ -1799,7 +2167,7 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                 : "本机回环入口"
           }}
         </span>
-        <span class="login-hint">终端可通过 sudo navie user 查看账号</span>
+        <span class="login-hint">终端可通过 sudo naive user 查看账号</span>
       </div>
     </form>
   </div>
@@ -2047,6 +2415,202 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
               >
                 <RotateCcw aria-hidden="true" />重启核心
               </button>
+            </div>
+          </section>
+
+          <!-- 3x-ui Style Real-Time System Status Panel -->
+          <section v-if="sysStats || state.sys" class="sys-panel">
+            <div class="card-head">
+              <h3><Cpu aria-hidden="true" />系统状态</h3>
+              <div class="row">
+                <span class="pill ok">实时监控</span>
+                <span class="pill muted mono">{{
+                  (sysStats || state.sys).osName || state.platform
+                }}</span>
+              </div>
+            </div>
+
+            <div class="sys-gauges">
+              <div
+                class="gauge-card"
+                :title="(sysStats || state.sys).cpuModel || 'CPU 使用率'"
+              >
+                <div class="gauge-ring-wrap">
+                  <svg class="gauge-svg" viewBox="0 0 88 88" aria-hidden="true">
+                    <circle class="gauge-track" cx="44" cy="44" :r="GAUGE_R" />
+                    <circle
+                      class="gauge-bar"
+                      :class="gaugeTier((sysStats || state.sys).cpuPercent)"
+                      cx="44"
+                      cy="44"
+                      :r="GAUGE_R"
+                      :stroke-dasharray="GAUGE_C"
+                      :stroke-dashoffset="
+                        gaugeDashOffset((sysStats || state.sys).cpuPercent)
+                      "
+                    />
+                  </svg>
+                  <strong class="gauge-pct mono"
+                    >{{ fmtPct((sysStats || state.sys).cpuPercent) }}%</strong
+                  >
+                </div>
+                <div class="gauge-label">CPU</div>
+                <div class="gauge-sub mono">
+                  {{ (sysStats || state.sys).cpuCores || 1 }} 核心
+                </div>
+              </div>
+
+              <div class="gauge-card">
+                <div class="gauge-ring-wrap">
+                  <svg class="gauge-svg" viewBox="0 0 88 88" aria-hidden="true">
+                    <circle class="gauge-track" cx="44" cy="44" :r="GAUGE_R" />
+                    <circle
+                      class="gauge-bar"
+                      :class="gaugeTier((sysStats || state.sys).memPercent)"
+                      cx="44"
+                      cy="44"
+                      :r="GAUGE_R"
+                      :stroke-dasharray="GAUGE_C"
+                      :stroke-dashoffset="
+                        gaugeDashOffset((sysStats || state.sys).memPercent)
+                      "
+                    />
+                  </svg>
+                  <strong class="gauge-pct mono"
+                    >{{ fmtPct((sysStats || state.sys).memPercent) }}%</strong
+                  >
+                </div>
+                <div class="gauge-label">内存</div>
+                <div class="gauge-sub mono">
+                  {{ fmtBytes((sysStats || state.sys).memUsed) }} /
+                  {{ fmtBytes((sysStats || state.sys).memTotal) }}
+                </div>
+              </div>
+
+              <div class="gauge-card">
+                <div class="gauge-ring-wrap">
+                  <svg class="gauge-svg" viewBox="0 0 88 88" aria-hidden="true">
+                    <circle class="gauge-track" cx="44" cy="44" :r="GAUGE_R" />
+                    <circle
+                      class="gauge-bar"
+                      :class="gaugeTier((sysStats || state.sys).swapPercent)"
+                      cx="44"
+                      cy="44"
+                      :r="GAUGE_R"
+                      :stroke-dasharray="GAUGE_C"
+                      :stroke-dashoffset="
+                        gaugeDashOffset((sysStats || state.sys).swapPercent)
+                      "
+                    />
+                  </svg>
+                  <strong class="gauge-pct mono">{{
+                    (sysStats || state.sys).swapTotal
+                      ? fmtPct((sysStats || state.sys).swapPercent) + "%"
+                      : "0.0%"
+                  }}</strong>
+                </div>
+                <div class="gauge-label">Swap</div>
+                <div class="gauge-sub mono">
+                  {{
+                    (sysStats || state.sys).swapTotal
+                      ? `${fmtBytes((sysStats || state.sys).swapUsed)} / ${fmtBytes((sysStats || state.sys).swapTotal)}`
+                      : "未启用 Swap"
+                  }}
+                </div>
+              </div>
+
+              <div class="gauge-card">
+                <div class="gauge-ring-wrap">
+                  <svg class="gauge-svg" viewBox="0 0 88 88" aria-hidden="true">
+                    <circle class="gauge-track" cx="44" cy="44" :r="GAUGE_R" />
+                    <circle
+                      class="gauge-bar"
+                      :class="gaugeTier((sysStats || state.sys).diskPercent)"
+                      cx="44"
+                      cy="44"
+                      :r="GAUGE_R"
+                      :stroke-dasharray="GAUGE_C"
+                      :stroke-dashoffset="
+                        gaugeDashOffset((sysStats || state.sys).diskPercent)
+                      "
+                    />
+                  </svg>
+                  <strong class="gauge-pct mono"
+                    >{{ fmtPct((sysStats || state.sys).diskPercent) }}%</strong
+                  >
+                </div>
+                <div class="gauge-label">硬盘</div>
+                <div class="gauge-sub mono">
+                  {{ fmtBytes((sysStats || state.sys).diskUsed) }} /
+                  {{ fmtBytes((sysStats || state.sys).diskTotal) }}
+                </div>
+              </div>
+            </div>
+
+            <div class="sys-telemetry">
+              <div class="sys-col">
+                <div class="line">
+                  <span>系统负载 (1 / 5 / 15m)</span>
+                  <span class="kv-val mono">{{
+                    fmtLoad((sysStats || state.sys).load)
+                  }}</span>
+                </div>
+                <div class="line">
+                  <span>系统运行时间</span>
+                  <span class="kv-val mono">{{
+                    fmtDurationSec((sysStats || state.sys).osUptime)
+                  }}</span>
+                </div>
+                <div class="line">
+                  <span>TCP / UDP 连接数</span>
+                  <span class="kv-val mono"
+                    >{{ (sysStats || state.sys).tcpCount ?? 0 }} /
+                    {{ (sysStats || state.sys).udpCount ?? 0 }}</span
+                  >
+                </div>
+                <div class="line">
+                  <span>面板内存 / 运行时</span>
+                  <span class="kv-val mono"
+                    >{{ fmtBytes((sysStats || state.sys).panelMem) }} ·
+                    {{ (sysStats || state.sys).goVersion }}</span
+                  >
+                </div>
+              </div>
+
+              <div class="sys-col">
+                <div class="line">
+                  <span>实时网络速率</span>
+                  <div class="row">
+                    <span class="pill info mono"
+                      >↑ {{ fmtBytes((sysStats || state.sys).netUpSpeed) }}/s</span
+                    >
+                    <span class="pill ok mono"
+                      >↓
+                      {{ fmtBytes((sysStats || state.sys).netDownSpeed) }}/s</span
+                    >
+                  </div>
+                </div>
+                <div class="line">
+                  <span>总流量（上传 / 下载）</span>
+                  <span class="kv-val mono"
+                    >↑ {{ fmtBytes((sysStats || state.sys).netSentTotal) }} · ↓
+                    {{ fmtBytes((sysStats || state.sys).netRecvTotal) }}</span
+                  >
+                </div>
+                <div class="line">
+                  <span>CPU 型号</span>
+                  <span class="kv-val muted">{{
+                    (sysStats || state.sys).cpuModel ||
+                    `${(sysStats || state.sys).cpuCores || 1} 核处理器`
+                  }}</span>
+                </div>
+                <div class="line">
+                  <span>内核版本</span>
+                  <span class="kv-val mono">{{
+                    (sysStats || state.sys).kernel || state.platform
+                  }}</span>
+                </div>
+              </div>
             </div>
           </section>
 
@@ -3261,7 +3825,7 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
               <h3><KeyRound aria-hidden="true" />DNS 自动签发与续期</h3>
             </div>
             <p class="hint">
-              使用前请先在服务器执行 <code>sudo navie tools</code> 安装
+              使用前请先在服务器执行 <code>sudo naive tools</code> 安装
               acme.sh。签发在后台执行，完成后点击「保存并应用」。
               <template v-if="allDomains.length > 1">
                 本次将同时为全部 {{ allDomains.length }} 个域名签发同一张 SAN 证书（需归属同一 DNS 服务商）。
@@ -3343,9 +3907,29 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
           <section>
             <div class="card-head">
               <h3><History aria-hidden="true" />DNS 续期日志</h3>
+              <div class="row">
+                <span
+                  class="pill"
+                  :class="state.renewTimerActive ? 'ok' : 'muted'"
+                >
+                  {{
+                    state.renewTimerActive
+                      ? "自动续期已开启"
+                      : "未开启（无 DNS 证书）"
+                  }}
+                </span>
+                <button
+                  type="button"
+                  class="btn-sm"
+                  :disabled="!state.renewal"
+                  @click="clearLogs('renewal', 'DNS 续期日志')"
+                >
+                  <Trash2 aria-hidden="true" />清空日志
+                </button>
+              </div>
             </div>
             <p class="hint">
-              仅记录通过上方「DNS 自动签发」申请证书的每日定时续期检查（<code>退出码 0</code> 代表定时任务执行正常；若 <code>Starting cron</code> 与 <code>End cron</code> 之间无域名输出，说明当前未通过 DNS 签发过证书——443 自动管理模式由核心内置自动续期，无需经过此任务）。
+              仅当存在已签发/在用的 DNS 证书时自动启用每日定时续期任务；无 DNS 证书（如使用 443 自动管理或手动上传证书）时不开启续期任务。日志会按「面板设置」中的最长保留时间自动裁剪。
             </p>
             <pre class="log-box">{{
               state.renewal || "暂无定时检查记录"
@@ -3368,7 +3952,7 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
             <p class="hint">
               {{ state.platform }} ·
               优先下载官方预编译核心，缺少匹配版本时本机编译（需已执行
-              <code>sudo navie tools</code>）。安装过程在后台执行。
+              <code>sudo naive tools</code>）。安装过程在后台执行。
             </p>
             <div class="row" style="margin-bottom: 12px">
               <button type="button" @click="fetchReleases">
@@ -3461,7 +4045,7 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
             </div>
             <p class="hint">
               支持单独修改登录用户名、单独修改密码或同时修改。保存后会自动注销其他登录会话；忘记时可在服务器运行
-              <code>sudo navie user</code> 或 <code>sudo navie reset</code>。
+              <code>sudo naive user</code> 或 <code>sudo naive reset</code>。
             </p>
             <form
               ref="credForm"
@@ -3565,6 +4149,132 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
                 </button>
               </div>
             </form>
+          </section>
+
+          <section data-save-scope="panel-access">
+            <div class="card-head">
+              <h3><Server aria-hidden="true" />面板监听地址与端口</h3>
+              <div class="row">
+                <span class="pill info">{{ state.accessMode }}</span>
+                <code class="mono"
+                  >{{ state.panelAccess?.listenIP || "127.0.0.1" }}:{{
+                    state.panelAccess?.listenPort || 7891
+                  }}</code
+                >
+              </div>
+            </div>
+            <p class="hint">
+              与 3x-ui 面板一致：留空或填 <code>0.0.0.0</code> 监听全部 IPv4 网卡，填
+              <code>127.0.0.1</code> 仅限本机回环 / SSH 隧道 / 同机反代。保存后自动预检端口并平滑重启面板，若新地址不可达将在 10 秒内自动回滚（终端也可运行
+              <code>sudo naive access</code> 修改）。
+            </p>
+            <div class="pair">
+              <div class="field-cell">
+                <label for="panel-listen-ip">面板监听 IP</label>
+                <input
+                  id="panel-listen-ip"
+                  class="mono"
+                  v-model.trim="accessForm.ListenIP"
+                  placeholder="0.0.0.0（全部网卡）或 127.0.0.1"
+                />
+                <div class="ip-chip-row">
+                  <button
+                    v-for="ipOpt in listenIpPresets"
+                    :key="ipOpt"
+                    type="button"
+                    class="btn-xs mono"
+                    :class="{ primary: accessForm.ListenIP === ipOpt }"
+                    @click="accessForm.ListenIP = ipOpt"
+                  >
+                    {{
+                      ipOpt === "127.0.0.1"
+                        ? "127.0.0.1 (本机)"
+                        : ipOpt === "0.0.0.0"
+                          ? "0.0.0.0 (全部IPv4)"
+                          : ipOpt === "::"
+                            ? ":: (全部IPv6)"
+                            : ipOpt
+                    }}
+                  </button>
+                </div>
+              </div>
+              <label
+                >面板监听端口（1024–65535）<input
+                  type="number"
+                  min="1024"
+                  max="65535"
+                  v-model.number="accessForm.ListenPort"
+              /></label>
+              <label
+                >面板公钥证书路径（可选，留空使用 HTTP）<input
+                  class="mono"
+                  v-model.trim="accessForm.CertPath"
+                  placeholder="/etc/navie/panel/fullchain.pem"
+              /></label>
+              <label
+                >面板私钥路径（可选，留空使用 HTTP）<input
+                  class="mono"
+                  v-model.trim="accessForm.KeyPath"
+                  placeholder="/etc/navie/panel/key.pem"
+              /></label>
+            </div>
+            <label
+              >允许访问的域名或 IP（可选，留空不限制 Host，任意域名/IP/隧道均可访问）<input
+                class="mono"
+                v-model.trim="accessForm.Domain"
+                placeholder="留空不限制，或填写 panel.example.com"
+            /></label>
+            <details class="adv-details">
+              <summary>上传面板 HTTPS 证书文件 / 反代转发 IP 选项</summary>
+              <div class="pair">
+                <label
+                  >上传面板证书 PEM / CRT<input
+                    ref="panelCertInput"
+                    type="file"
+                    @change="panelCertFile = file($event)"
+                /></label>
+                <label
+                  >上传面板私钥 PEM / KEY<input
+                    ref="panelKeyInput"
+                    type="file"
+                    @change="panelKeyFile = file($event)"
+                /></label>
+              </div>
+              <div class="row" style="margin-bottom: 10px">
+                <button
+                  type="button"
+                  :disabled="!panelCertFile || !panelKeyFile"
+                  @click="uploadPanelCertPair"
+                >
+                  <Upload aria-hidden="true" />上传并回填面板证书路径
+                </button>
+              </div>
+              <label class="toggle-row compact">
+                <input
+                  type="checkbox"
+                  class="switch"
+                  v-model="accessForm.TrustProxy"
+                />
+                <span
+                  >信任本机反代转发的真实客户端 IP（读取 X-Forwarded-For，仅同机可信反代后建议开启）</span
+                >
+              </label>
+            </details>
+            <p v-if="isOpenHttpListen" class="hint bad">
+              提示：当前监听非回环地址且未填写面板证书（采用明文 HTTP），公网环境建议配置面板 HTTPS 证书或配合反向代理加密传输。
+            </p>
+            <div class="row" style="margin-top: 8px">
+              <button type="button" class="primary" @click="savePanelAccess">
+                <Check aria-hidden="true" />保存监听设置并重启面板
+              </button>
+              <button
+                v-if="accessDirty"
+                type="button"
+                @click="resetAccessDraft"
+              >
+                还原修改
+              </button>
+            </div>
           </section>
 
           <section data-save-scope="panel-path">
@@ -3741,10 +4451,166 @@ function coreAction(op: "start" | "stop" | "restart", label: string) {
 
           <section>
             <div class="card-head">
-              <h3><History aria-hidden="true" />登录与安全审计日志</h3>
-              <button type="button" @click="loadAudit">
-                <RefreshCw aria-hidden="true" />刷新日志
+              <h3><Trash2 aria-hidden="true" />系统垃圾与无用缓存清理</h3>
+              <span v-if="cleanupScan" class="pill info mono">
+                可回收
+                {{
+                  fmtBytes(
+                    cleanupScan.panelCacheBytes + cleanupScan.systemTrashBytes,
+                  )
+                }}
+              </span>
+            </div>
+            <p class="hint">
+              安全清理未引用的历史站点包、退役证书残留、核心源码编译缓存、SQLite 数据库碎片，以及系统 APT 安装包缓存、过期 systemd 日志归档、<code>/tmp</code> 陈旧临时文件与已轮转压缩日志（终端也可执行
+              <code>sudo naive clean</code>）。
+            </p>
+            <div class="cleanup-options">
+              <label class="toggle-row compact">
+                <input
+                  type="checkbox"
+                  class="switch"
+                  v-model="cleanPanelCache"
+                />
+                <span>
+                  面板冗余数据与编译缓存（历史站点快照 / 退役证书 / Go 编译缓存 / 数据库 VACUUM）
+                  <b v-if="cleanupScan" class="pill muted mono">{{
+                    fmtBytes(cleanupScan.panelCacheBytes)
+                  }}</b>
+                </span>
+              </label>
+              <label class="toggle-row compact">
+                <input
+                  type="checkbox"
+                  class="switch"
+                  v-model="cleanSystemTrash"
+                />
+                <span>
+                  系统无用垃圾与缓存（APT 缓存 / 过期 journal 归档 / /tmp 陈旧文件 / 旧压缩日志）
+                  <b v-if="cleanupScan" class="pill muted mono">{{
+                    cleanupScan.systemSupported
+                      ? fmtBytes(cleanupScan.systemTrashBytes)
+                      : "需 Linux 环境"
+                  }}</b>
+                </span>
+              </label>
+            </div>
+            <div class="row" style="margin-top: 10px">
+              <button type="button" @click="scanTrash">
+                <RefreshCw aria-hidden="true" />扫描可清理空间
               </button>
+              <button
+                type="button"
+                class="primary"
+                :disabled="!cleanPanelCache && !cleanSystemTrash"
+                @click="runTrashCleanup"
+              >
+                <Trash2 aria-hidden="true" />立即清理选中项
+              </button>
+            </div>
+          </section>
+
+          <section>
+            <div class="card-head">
+              <h3><History aria-hidden="true" />日志保留策略与统一清理</h3>
+              <span class="pill muted">
+                {{
+                  savedRetentionDays > 0
+                    ? `保留 ${savedRetentionDays} 天`
+                    : "不限天数"
+                }}
+              </span>
+            </div>
+            <p class="hint">
+              统一控制登录与安全审计日志、DNS 续期日志与 systemd 服务运行日志的最长保留时间，超期记录将自动定时裁剪。
+            </p>
+            <div class="pair align-end">
+              <label
+                >日志最长保留时间<select v-model.number="retentionDays">
+                  <option :value="1">1 天</option>
+                  <option :value="7">7 天</option>
+                  <option :value="14">14 天</option>
+                  <option :value="30">30 天（默认推荐）</option>
+                  <option :value="90">90 天</option>
+                  <option :value="180">180 天</option>
+                  <option :value="365">365 天</option>
+                  <option :value="0">永久保留（仅按条数与容量上限保护）</option>
+                </select></label
+              >
+              <div class="field-action">
+                <button
+                  type="button"
+                  class="primary"
+                  @click="saveLogRetention"
+                >
+                  保存保留策略
+                </button>
+              </div>
+            </div>
+            <div class="row" style="margin-top: 10px">
+              <button
+                type="button"
+                @click="
+                  serviceLogsShown
+                    ? (serviceLogsShown = false)
+                    : loadServiceLogs()
+                "
+              >
+                <Activity aria-hidden="true" />{{
+                  serviceLogsShown ? "收起服务运行日志" : "查看服务运行日志"
+                }}
+              </button>
+              <button
+                v-if="serviceLogsShown"
+                type="button"
+                @click="loadServiceLogs"
+              >
+                <RefreshCw aria-hidden="true" />刷新运行日志
+              </button>
+              <button
+                type="button"
+                @click="clearLogs('service', '服务运行日志')"
+              >
+                <Trash2 aria-hidden="true" />清空运行日志
+              </button>
+              <button
+                type="button"
+                @click="clearLogs('renewal', 'DNS 续期日志')"
+              >
+                <Trash2 aria-hidden="true" />清空 DNS 续期日志
+              </button>
+              <button
+                type="button"
+                class="danger-btn"
+                @click="clearLogs('all', '全部面板日志')"
+              >
+                <Trash2 aria-hidden="true" />一键清空全部日志
+              </button>
+            </div>
+            <pre
+              v-if="serviceLogsShown"
+              class="log-box"
+              style="margin-top: 12px; max-height: 320px; overflow-y: auto"
+              >{{ serviceLogs || "暂无服务运行日志" }}</pre
+            >
+          </section>
+
+          <section>
+            <div class="card-head">
+              <h3><History aria-hidden="true" />登录与安全审计日志</h3>
+              <div class="row">
+                <button type="button" @click="loadAudit">
+                  <RefreshCw aria-hidden="true" />刷新日志
+                </button>
+                <button
+                  type="button"
+                  class="danger-btn"
+                  :disabled="!audits.length"
+                  @click="clearLogs('audit', '登录与安全审计日志')"
+                >
+                  <Trash2 aria-hidden="true" />清空审计日志
+                </button>
+              </div>
             </div>
             <p v-if="!audits.length" class="hint">暂无审计记录。</p>
             <div

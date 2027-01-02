@@ -25,6 +25,7 @@ assert.equal(execFileSync(bin, ['compare-version', 'v1.10.0', 'v1.11.0']).toStri
 assert.equal(execFileSync(bin, ['compare-version', 'v1.11.0', 'v1.12.0']).toString().trim(), 'upgrade')
 assert.equal(execFileSync(bin, ['compare-version', 'v1.12.0', 'v1.13.0']).toString().trim(), 'upgrade')
 assert.equal(execFileSync(bin, ['compare-version', 'v1.13.0', 'v1.14.0']).toString().trim(), 'upgrade')
+assert.equal(execFileSync(bin, ['compare-version', 'v1.14.0', 'v1.15.0']).toString().trim(), 'upgrade')
 // Verify `panel sync-core` fails closed when Caddyfile exists without panel.db (and never creates an empty DB).
 const orphanDir = mkdtempSync(resolve(tmpdir(), 'navie-sync-orphan-'))
 try {
@@ -56,6 +57,7 @@ try {
   page.setDefaultTimeout(5000)
 
   await page.goto('http://127.0.0.1:17891/')
+  await page.getByText('终端可通过 sudo naive user 查看账号').waitFor()
   // Verify dark/light mode toggle before login.
   await page.getByRole('button', { name: '深色模式', exact: true }).click()
   assert.equal(await page.evaluate(() => document.documentElement.getAttribute('data-darkmode')), 'true')
@@ -80,8 +82,13 @@ try {
   await page.getByLabel('管理员密码').fill(pwd)
   await click('登录')
   await page.locator('.hero').waitFor()
-  await page.locator('.line', { hasText: '面板版本' }).getByText('1.14.0').waitFor()
-  await page.locator('aside .brand-ver').getByText('v1.14.0').waitFor()
+  await page.locator('.line', { hasText: '面板版本' }).getByText('1.15.0').waitFor()
+  await page.locator('aside .brand-ver').getByText('v1.15.0').waitFor()
+  // Verify 3x-ui style System Status panel & 4 circular gauges on Overview.
+  await page.locator('.sys-panel').waitFor()
+  assert.equal(await page.locator('.sys-panel .gauge-card').count(), 4)
+  await page.locator('.sys-panel').getByText('系统负载 (1 / 5 / 15m)').waitFor()
+  await page.locator('.sys-panel').getByText('实时网络速率').waitFor()
   await page.locator('.line', { hasText: 'TLS 握手协议' }).getByText('TLS 1.2 + TLS 1.3').waitFor()
   await page.locator('.line', { hasText: '管理员账号' }).getByText(initUser).waitFor()
   await page.locator('.line', { hasText: 'UDP 端口 (QUIC)' }).waitFor()
@@ -171,6 +178,23 @@ try {
   await page.locator('svg[aria-label="2FA 二维码"]').waitFor()
   await click('取消')
 
+  // Verify 3x-ui style Panel Listen IP/Port card, System Garbage Cleanup, and Log Retention/Clear on Panel Settings.
+  const listenIpInput = page.getByLabel('面板监听 IP')
+  assert.equal(await listenIpInput.inputValue(), '127.0.0.1')
+  await page.getByRole('button', { name: '0.0.0.0 (全部IPv4)', exact: true }).click()
+  assert.equal(await listenIpInput.inputValue(), '0.0.0.0')
+  await click('还原修改')
+  assert.equal(await listenIpInput.inputValue(), '127.0.0.1')
+
+  await click('扫描可清理空间')
+  await page.getByText(/扫描完成/).waitFor()
+
+  await page.getByLabel('日志最长保留时间').selectOption('14')
+  await click('保存保留策略')
+  await page.getByText('日志最长保留时间已设为 14 天，超期历史日志已自动裁剪').waitFor()
+  await click('查看服务运行日志')
+  await click('收起服务运行日志')
+
   page.once('dialog', d => d.accept())
   await page.getByPlaceholder('/panel-abc/').fill('/panel-v15/')
   await click('保存面板路径')
@@ -243,7 +267,8 @@ try {
   await click('内置模板')
   await click('证书管理')
   assert.equal(await page.getByLabel('TLS 握手协议版本').inputValue(), 'tls1.3')
-  await page.getByText('退出码 0').waitFor()
+  await page.getByText('未开启（无 DNS 证书）').waitFor()
+  await page.getByText('sudo naive tools').waitFor()
   await click('核心管理')
   await click('代理与账号')
   assert.equal(await page.locator('.account-item').first().getByLabel('用户名').inputValue(), 'alice')

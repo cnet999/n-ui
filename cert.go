@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +28,76 @@ var (
 	expiryCacheExp time.Time
 )
 
+var maintExec = runMaint
+var renewTimerActive = checkRenewTimerActive
+
+func runMaint(timeout time.Duration, args ...string) (string, error) {
+	if runtime.GOOS != "linux" {
+		return "", errors.New("需要 Linux systemd 运行环境")
+	}
+	full := append([]string{"-n", "/usr/local/lib/navie/maint"}, args...)
+	return command(timeout, "sudo", full...)
+}
+
+func checkRenewTimerActive() bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	_, e := command(3*time.Second, "systemctl", "is-active", "--quiet", "navie-renew.timer")
+	return e == nil
+}
+
+func isDNSCertPath(p string) bool {
+	s := filepath.ToSlash(strings.TrimSpace(p))
+	return strings.Contains(s, "/certs/dns-")
+}
+
+func certPathExists(p string) bool {
+	if p == "" {
+		return false
+	}
+	if exists(p) {
+		return true
+	}
+	rel := strings.TrimPrefix(filepath.ToSlash(p), "/var/lib/navie/")
+	return rel != p && exists(rel)
+}
+
+func hasManagedDNSCerts() bool {
+	if db != nil {
+		rawCfg, _ := get("config")
+		if strings.TrimSpace(rawCfg) != "" {
+			if c, err := current(); err == nil && c.Cert == "file" && isDNSCertPath(c.Chain) && certPathExists(c.Chain) {
+				return true
+			}
+			if d, err := loadDraft(); err == nil && d != nil && d.Config.Cert == "file" && isDNSCertPath(d.Config.Chain) {
+				return true
+			}
+			if t := getTask(); t != nil && t.Op == "dns" && t.Running {
+				return true
+			}
+			return false
+		}
+		if d, err := loadDraft(); err == nil && d != nil && d.Config.Cert == "file" && isDNSCertPath(d.Config.Chain) {
+			return true
+		}
+	}
+	matches, _ := filepath.Glob("certs/dns-*/fullchain.pem")
+	return len(matches) > 0
+}
+
+func setRenewTimer(enable bool) {
+	op := "renew-disable"
+	if enable {
+		op = "renew-enable"
+	}
+	_, _ = maintExec(15*time.Second, op)
+}
+
+func syncRenewTimer() {
+	setRenewTimer(hasManagedDNSCerts())
+}
+
 func invalidateExpiryCache() {
 	expiryMu.Lock()
 	expiryCacheKey = ""
@@ -36,6 +107,7 @@ func invalidateExpiryCache() {
 }
 
 func renewalLog() string {
+	_ = pruneRenewalLog(getLogRetentionDays(), time.Now())
 	b, _ := os.ReadFile("renewal.log")
 	if len(b) > 4096 {
 		b = b[len(b)-4096:]
@@ -589,6 +661,7 @@ func issueDNS(home, plugin string, in dnsReq, env []string, update func(string))
 		return nil, err
 	}
 	invalidateExpiryCache()
+	setRenewTimer(true)
 	return dnsCertResult{
 		Domain:  domains[0],
 		Domains: domains,
@@ -611,11 +684,12 @@ func lastLine(s string) string {
 }
 
 func gcCerts(c Config) {
+	defer syncRenewTimer()
 	entries, err := os.ReadDir("certs")
 	if err != nil {
 		return
 	}
-	keep := map[string]bool{}
+	keep := map[string]bool{"panel": true}
 	protectCfg := func(cfg Config) {
 		for _, d := range configDomains(cfg) {
 			keep["dns-"+d] = true
@@ -629,6 +703,11 @@ func gcCerts(c Config) {
 	protectCfg(c)
 	if d, dErr := loadDraft(); dErr == nil && d != nil {
 		protectCfg(d.Config)
+	}
+	if t := getTask(); t != nil && t.Op == "dns" && t.Done && t.Error == "" {
+		if res, ok := t.Result.(dnsCertResult); ok && res.Chain != "" {
+			keep[filepath.Base(filepath.Dir(res.Chain))] = true
+		}
 	}
 	cutoff := time.Now().Add(-10 * time.Minute)
 	acmeBin := filepath.Join(acmeHome, "acme.sh")

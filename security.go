@@ -463,18 +463,19 @@ func recordAudit(ip, action string, ok bool, detail string) {
 	if db == nil {
 		return
 	}
+	now := time.Now()
 	auditMu.Lock()
 	defer auditMu.Unlock()
-	entries := readAuditLocked()
+	entries := filterAuditByRetention(readAuditLocked(), getLogRetentionDays(), now)
 	entries = append([]AuditEntry{{
-		Time:   time.Now().Format("2006-01-02 15:04:05"),
+		Time:   now.Format("2006-01-02 15:04:05"),
 		IP:     ip,
 		Action: action,
 		OK:     ok,
 		Detail: detail,
 	}}, entries...)
-	if len(entries) > 100 {
-		entries = entries[:100]
+	if len(entries) > 200 {
+		entries = entries[:200]
 	}
 	b, _ := json.Marshal(entries)
 	_ = set("audit", string(b))
@@ -493,9 +494,18 @@ func readAuditLocked() []AuditEntry {
 }
 
 func getAuditLogs() []AuditEntry {
+	now := time.Now()
+	days := getLogRetentionDays()
 	auditMu.Lock()
 	defer auditMu.Unlock()
-	return readAuditLocked()
+	raw := readAuditLocked()
+	filtered := filterAuditByRetention(raw, days, now)
+	if len(filtered) != len(raw) {
+		if b, err := json.Marshal(filtered); err == nil {
+			_ = set("audit", string(b))
+		}
+	}
+	return filtered
 }
 
 func backupDigest(cfg Config, panelPath string) string {

@@ -808,15 +808,15 @@ func TestSystemdIsolationAndScriptChecksums(t *testing.T) {
 			t.Fatalf("%s missing /etc/navie/panel isolation in InaccessiblePaths:\n%s", unit, s)
 		}
 	}
-	navieScript, err := os.ReadFile("navie")
+	naiveScript, err := os.ReadFile("naive")
 	if err != nil {
-		t.Fatalf("read navie: %v", err)
+		t.Fatalf("read naive: %v", err)
 	}
-	ns := string(navieScript)
+	ns := string(naiveScript)
 	if !strings.Contains(ns, "86aaff8ad8b4fd1c93a3fd376d2f7a90640d904fd84ccb28fdb60bdd72a1a3a7  acme.tar.gz") ||
 		!strings.Contains(ns, "sha256sum -c -") ||
 		!strings.Contains(ns, "--proto '=https'") {
-		t.Fatalf("navie script missing acme.sh SHA-256 verification or HTTPS proto enforcement")
+		t.Fatalf("naive script missing acme.sh SHA-256 verification or HTTPS proto enforcement")
 	}
 }
 
@@ -1142,5 +1142,170 @@ func TestTLSProtocolVersionSelectionRenderValidateProbeAndBackup(t *testing.T) {
 	probeCfg.Port = p13
 	if err := probeSite(probeCfg); err != nil {
 		t.Fatalf("strict TLS 1.3 probe should succeed against TLS 1.3 server: %v", err)
+	}
+}
+
+func TestV115OnDemandRenewLogRetentionCleanupAccessAndSysStats(t *testing.T) {
+	fixture(t)
+	origMaint := maintExec
+	defer func() { maintExec = origMaint }()
+
+	var maintCalls []string
+	maintExec = func(_ time.Duration, args ...string) (string, error) {
+		maintCalls = append(maintCalls, strings.Join(args, " "))
+		if len(args) > 0 && args[0] == "sys-scan" {
+			return `{"aptBytes":1024,"tmpBytes":2048,"rotatedLogBytes":512,"journalArchiveBytes":4096}`, nil
+		}
+		if len(args) > 0 && args[0] == "sys-clean" {
+			return `{"freedBytes":7680}`, nil
+		}
+		return "", nil
+	}
+
+	// 1) On-demand DNS renewal timer: disabled when no DNS cert exists, enabled when DNS cert is active,
+	// and disabled again immediately when switching back to 443 auto cert.
+	if hasManagedDNSCerts() {
+		t.Fatal("fresh installation without DNS certs must report hasManagedDNSCerts() == false")
+	}
+	syncRenewTimer()
+	if len(maintCalls) == 0 || maintCalls[len(maintCalls)-1] != "renew-disable" {
+		t.Fatalf("expected renew-disable when no DNS cert exists, got %v", maintCalls)
+	}
+
+	dnsDir := filepath.Join("certs", "dns-tls.example.com")
+	if err := os.MkdirAll(dnsDir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	chainPath, keyPath := writeSelfSignedSAN(t, dnsDir, []string{"tls.example.com"})
+	dnsCfg := Config{
+		Domain:   "tls.example.com",
+		Port:     8443,
+		Cert:     "file",
+		Chain:    "/var/lib/navie/certs/dns-tls.example.com/fullchain.pem",
+		Key:      "/var/lib/navie/certs/dns-tls.example.com/key.pem",
+		Mode:     "template",
+		Site:     "studio",
+		Title:    "DNS Managed",
+		Accounts: []Account{},
+	}
+	_ = chainPath
+	_ = keyPath
+	rawDNS, _ := json.Marshal(dnsCfg)
+	if err := commitConfig(rawDNS, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !hasManagedDNSCerts() {
+		t.Fatal("expected hasManagedDNSCerts() == true when active config uses certs/dns-*")
+	}
+	syncRenewTimer()
+	if maintCalls[len(maintCalls)-1] != "renew-enable" {
+		t.Fatalf("expected renew-enable when DNS cert is active, got %v", maintCalls)
+	}
+
+	autoCfg := dnsCfg
+	autoCfg.Port = 443
+	autoCfg.Cert = "auto"
+	autoCfg.Chain = ""
+	autoCfg.Key = ""
+	rawAuto, _ := json.Marshal(autoCfg)
+	if err := commitConfig(rawAuto, nil); err != nil {
+		t.Fatal(err)
+	}
+	if hasManagedDNSCerts() {
+		t.Fatal("switching back to 443 auto cert must report hasManagedDNSCerts() == false")
+	}
+	syncRenewTimer()
+	if maintCalls[len(maintCalls)-1] != "renew-disable" {
+		t.Fatalf("expected renew-disable after switching to auto cert, got %v", maintCalls)
+	}
+
+	// 2) Log retention pruning (audit logs + renewal.log blocks) and manual log clearing.
+	now := time.Now()
+	oldAudit := AuditEntry{Time: now.AddDate(0, 0, -45).Format("2006-01-02 15:04:05"), IP: "127.0.0.1", Action: "login", OK: true, Detail: "old"}
+	freshAudit := AuditEntry{Time: now.Add(-2 * time.Hour).Format("2006-01-02 15:04:05"), IP: "127.0.0.1", Action: "login", OK: true, Detail: "fresh"}
+	auditRaw, _ := json.Marshal([]AuditEntry{freshAudit, oldAudit})
+	_ = set("audit", string(auditRaw))
+
+	oldISO := now.AddDate(0, 0, -20).UTC().Format(time.RFC3339)
+	newISO := now.Add(-1 * time.Hour).UTC().Format(time.RFC3339)
+	renewSample := fmt.Sprintf("%s DNS 续期检查退出码 0\nold line\n%s DNS 续期检查退出码 0\nfresh line\n", oldISO, newISO)
+	if err := os.WriteFile("renewal.log", []byte(renewSample), 0640); err != nil {
+		t.Fatal(err)
+	}
+	if err := setLogRetentionDays(7); err != nil {
+		t.Fatal(err)
+	}
+	if got := getAuditLogs(); len(got) != 1 || got[0].Detail != "fresh" {
+		t.Fatalf("expected old audit entry pruned under 7-day retention, got %+v", got)
+	}
+	gotRenew := renewalLog()
+	if strings.Contains(gotRenew, "old line") || !strings.Contains(gotRenew, "fresh line") {
+		t.Fatalf("expected old renewal.log block pruned, got:\n%s", gotRenew)
+	}
+	if err := clearPanelLogs("all"); err != nil {
+		t.Fatal(err)
+	}
+	if len(getAuditLogs()) != 0 || renewalLog() != "" {
+		t.Fatal("clearPanelLogs(all) failed to clear audit and renewal logs")
+	}
+
+	// 3) System garbage & panel cache scan + cleanup protects live sites/certs while removing orphans.
+	liveSite := strings.Repeat("a", 48)
+	orphanSite := strings.Repeat("f", 48)
+	for _, id := range []string{liveSite, orphanSite} {
+		_ = os.MkdirAll(filepath.Join("public", id), 0750)
+		_ = os.WriteFile(filepath.Join("public", id, "index.html"), []byte(strings.Repeat("x", 512)), 0640)
+	}
+	_ = os.MkdirAll("core", 0750)
+	_ = os.WriteFile(conf, render(autoCfg, liveSite), 0640)
+	_ = os.MkdirAll("build-orphan123", 0700)
+	_ = os.WriteFile(filepath.Join("build-orphan123", "tmp.bin"), []byte(strings.Repeat("y", 1024)), 0600)
+
+	scan := scanCleanup()
+	if scan.PublicOrphanBytes < 512 || scan.CertOrphanBytes == 0 || scan.BuildCacheBytes < 1024 || scan.SystemTrashBytes != 7680 {
+		t.Fatalf("unexpected cleanup scan result: %+v", scan)
+	}
+	cleanRes, err := runCleanup(true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !exists(filepath.Join("public", liveSite, "index.html")) {
+		t.Fatal("cleanup must preserve live site directory")
+	}
+	if exists(filepath.Join("public", orphanSite)) || exists("build-orphan123") || exists(dnsDir) {
+		t.Fatal("cleanup failed to remove orphan public, build-*, or retired dns-* directory")
+	}
+	if cleanRes["systemFreedBytes"].(int64) != 7680 {
+		t.Fatalf("unexpected systemFreedBytes: %+v", cleanRes)
+	}
+
+	// 4) 3x-ui style web panel listen IP/port validation & HTTPS reverse-proxy Origin check.
+	openAcc, err := buildWebPanelAccess(WebAccessInput{ListenIP: "0.0.0.0", ListenPort: 2053}, 443)
+	if err != nil || openAcc.addr != "0.0.0.0:2053" || !openAcc.allowHTTP {
+		t.Fatalf("expected 3x-ui open 0.0.0.0:2053 HTTP access valid, got %+v err=%v", openAcc, err)
+	}
+	if _, err := buildWebPanelAccess(WebAccessInput{ListenIP: "0.0.0.0", ListenPort: 443}, 443); err == nil {
+		t.Fatal("panel port colliding with core port or <1024 must be rejected")
+	}
+	if _, err := buildWebPanelAccess(WebAccessInput{ListenIP: "0.0.0.0", ListenPort: 8443}, 8443); err == nil {
+		t.Fatal("panel port colliding with core port 8443 must be rejected")
+	}
+
+	origLocal := local
+	local = false
+	defer func() { local = origLocal }()
+	t.Setenv("NAVIE_TRUST_PROXY", "1")
+	rpReq := httptest.NewRequest("POST", "http://panel.example.com/api/state", nil)
+	rpReq.Host = "panel.example.com"
+	rpReq.Header.Set("Origin", "https://panel.example.com")
+	rpReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	if !sameOriginAPIRequest(rpReq) || !requestIsHTTPS(rpReq) {
+		t.Fatal("trusted HTTPS reverse proxy forwarding to 0.0.0.0 HTTP listener must pass sameOriginAPIRequest and set Secure cookie")
+	}
+
+	// 5) System status telemetry snapshot includes real CPU core count and runtime memory.
+	sys := currentSysStats()
+	if sys.CPUCores < 1 || sys.PanelMem == 0 || sys.GoVersion == "" {
+		t.Fatalf("unexpected SysStats snapshot: %+v", sys)
 	}
 }
